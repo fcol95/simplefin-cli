@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from decimal import Decimal
 
-from .queries import TX_DATE, iso, parse_date
+from .queries import TX_DATE, day, parse_date, utc
 
 DAY = 86400
 
@@ -169,9 +169,9 @@ def _evaluate(
         "monthly_cost": _money(typical * 30.44 / nominal),
         "yearly_cost": _money(typical * 365.25 / nominal),
         "occurrences": occurrences,
-        "first_seen": iso(int(min(c["date"] for c in matched)))[:10],
-        "last_charged": iso(int(last))[:10],
-        "next_expected": iso(int(next_expected))[:10],
+        "first_seen": day(min(c["date"] for c in matched)),
+        "last_charged": day(last),
+        "next_expected": day(next_expected),
         "status": "active" if active else "possibly cancelled",
         "confidence": confidence,
         "accounts": sorted({c["account"] for c in matched}),
@@ -230,7 +230,7 @@ def find_recurring(
         "recurring": results,
         "active_monthly_total": _money(sum(float(r["monthly_cost"]) * 100 for r in outflows)),
         "active_yearly_total": _money(sum(float(r["yearly_cost"]) * 100 for r in outflows)),
-        "history_from": iso(data_start)[:10] if data_start else None,
+        "history_from": day(data_start),
         "note": "Yearly and quarterly charges need history longer than one period to be detected.",
     }
 
@@ -244,7 +244,7 @@ def top_merchants(
     include_transfers: bool = False,
 ) -> dict:
     """Spending (outflows, excluding pending and transfers) grouped by normalized merchant."""
-    start, end = parse_date(since), parse_date(until)
+    start, end = parse_date(since), parse_date(until, end=True)
     totals: dict[str, dict] = {}
     for r in _rows(conn, start, end):
         if r["amount_cents"] >= 0 or (not include_transfers and is_transfer(r)):
@@ -256,8 +256,8 @@ def top_merchants(
         entry["accounts"].add(r["account"])
     ranked = sorted(totals.values(), key=lambda e: -e["cents"])[: max(1, limit)]
     return {
-        "since": iso(start),
-        "until": iso(end),
+        "since": utc(start),
+        "until_exclusive": utc(end),
         "merchants": [
             {
                 "merchant": e["merchant"],
