@@ -64,7 +64,7 @@ Set `SIMPLEFIN_AUTO_SYNC_HOURS` to change the 12 hours (values under 3 still wai
 | Tool | What it does |
 |---|---|
 | `list_accounts` | Accounts with institution, balance and balance date |
-| `list_transactions` | Newest first. Filters: `account` (id or part of name), `since`/`until` (`YYYY-MM-DD` as a UTC day, `until` inclusive, or `30d`), `search`, `min_amount`/`max_amount`, `pending`, `limit` |
+| `list_transactions` | Newest first, as `{transactions, returned, truncated, limit, matched_accounts}` (at most 1000; `truncated` means there were more). Filters: `account` (id, exact name, or part of name: the most specific match wins), `since`/`until` (`YYYY-MM-DD` as a UTC day, `until` inclusive, or `30d`), `search`, `min_amount`/`max_amount`, `pending`, `limit` |
 | `summarize_cash_flow` | Money in and out per account over a period |
 | `get_balance_history` | Balance recorded at each sync |
 | `find_recurring_charges` | Subscriptions, bills and installment fees that repeat: cadence, amount, monthly and yearly cost, next expected charge, confidence, and the total per month |

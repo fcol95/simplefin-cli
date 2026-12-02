@@ -89,19 +89,49 @@ def accounts(conn: sqlite3.Connection) -> list[dict]:
 
 def to_cents(value: str) -> int:
     try:
-        return int(Decimal(value) * 100)
-    except InvalidOperation:
+        amount = Decimal(str(value).strip())
+        if not amount.is_finite() or abs(amount) >= 10**13:
+            raise InvalidOperation
+        return int((amount * 100).to_integral_value())
+    except ArithmeticError:  # InvalidOperation, Overflow
         raise SimpleFINError(f"Invalid amount {value!r}") from None
 
 
 def resolve_account_ids(conn: sqlite3.Connection, account: str | None) -> list[str] | None:
-    """Match an account by exact id or case-insensitive name substring."""
+    """Match an account by exact id, then exact name, then name substring (ignoring case).
+
+    The most specific rule that matches anything wins, so "Chequing" picks the account named
+    exactly that rather than also sweeping in "US Chequing". Case is folded in Python rather than
+    by SQLite (which only folds ASCII), so an accented capital matches its lower-case form.
+    """
+    account = (account or "").strip()
     if not account:
         return None
+    rows = conn.execute("SELECT id, name FROM accounts ORDER BY name").fetchall()
+    # Compare the names as displayed (see client.untrusted), without hidden characters.
+    wanted = sanitize(account).casefold()
+    shown = {r["id"]: sanitize(r["name"] or "").casefold() for r in rows}
+    for matches in (
+        lambda r: r["id"] == account,
+        lambda r: shown[r["id"]] == wanted,
+        lambda r: wanted in shown[r["id"]],
+    ):
+        ids = [r["id"] for r in rows if matches(r)]
+        if ids:
+            return ids
+    return []
+
+
+def matched_accounts(conn: sqlite3.Connection, ids: list[str] | None) -> list[dict] | None:
+    if ids is None:
+        return None
+    if not ids:
+        return []
     rows = conn.execute(
-        "SELECT id FROM accounts WHERE id = ? OR sf_clean(name) LIKE ?", (account, f"%{sanitize(account)}%")
+        f"SELECT id, name, currency FROM accounts WHERE id IN ({','.join('?' * len(ids))}) ORDER BY name",
+        ids,
     ).fetchall()
-    return [r["id"] for r in rows]
+    return [{"id": r["id"], "name": untrusted(r["name"]), "currency": r["currency"]} for r in rows]
 
 
 def transactions(
@@ -116,11 +146,36 @@ def transactions(
     pending: bool | None = None,
     limit: int = 100,
 ) -> list[dict]:
+    return transaction_page(
+        conn, account=account, since=since, until=until, search=search, min_amount=min_amount,
+        max_amount=max_amount, pending=pending, limit=limit,
+    )["transactions"]
+
+
+def transaction_page(
+    conn: sqlite3.Connection,
+    *,
+    account: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    search: str | None = None,
+    min_amount: str | None = None,
+    max_amount: str | None = None,
+    pending: bool | None = None,
+    limit: int = 100,
+    max_limit: int = 5000,
+) -> dict:
+    """Transactions plus whether the limit cut the list short, and which accounts matched."""
+    limit = max(1, min(int(limit), max_limit))
     where, params = [], []
     ids = resolve_account_ids(conn, account)
+    page = {
+        "transactions": [], "returned": 0, "truncated": False, "limit": limit,
+        "matched_accounts": matched_accounts(conn, ids),  # None when no account filter was given
+    }
     if ids is not None:
         if not ids:
-            return []
+            return page
         where.append(f"t.account_id IN ({','.join('?' * len(ids))})")
         params += ids
     if (start := parse_date(since)) is not None:
@@ -145,8 +200,10 @@ def transactions(
               FROM transactions t LEFT JOIN accounts a ON a.id = t.account_id
               {'WHERE ' + ' AND '.join(where) if where else ''}
               ORDER BY date DESC, t.id DESC LIMIT ?"""
-    params.append(max(1, min(int(limit), 5000)))
-    return [
+    params.append(limit + 1)  # one extra row tells us whether there were more
+    rows = conn.execute(sql, params).fetchall()
+    page["truncated"] = len(rows) > limit
+    page["transactions"] = [
         {
             "date": day(r["date"]),
             "account": untrusted(r["account_name"]),
@@ -159,8 +216,10 @@ def transactions(
             "memo": untrusted(r["memo"]),
             "pending": bool(r["pending"]),
         }
-        for r in conn.execute(sql, params).fetchall()
+        for r in rows[:limit]
     ]
+    page["returned"] = len(page["transactions"])
+    return page
 
 
 def balance_history(conn: sqlite3.Connection, account: str, since: str | None = None) -> list[dict]:
@@ -186,7 +245,7 @@ def summary(conn: sqlite3.Connection, *, since: str | None = "30d", until: str |
     ids = resolve_account_ids(conn, account)
     if ids is not None:
         if not ids:
-            return {"accounts": []}
+            return {"accounts": [], "matched_accounts": []}
         where.append(f"t.account_id IN ({','.join('?' * len(ids))})")
         params += ids
     if (start := parse_date(since)) is not None:
@@ -196,7 +255,7 @@ def summary(conn: sqlite3.Connection, *, since: str | None = "30d", until: str |
         where.append(f"{TX_DATE} < ?")
         params.append(end)
     rows = conn.execute(
-        f"""SELECT a.name, a.currency, COUNT(*) AS n,
+        f"""SELECT t.account_id, a.name, a.currency, COUNT(*) AS n,
                    SUM(CASE WHEN t.amount_cents > 0 THEN t.amount_cents ELSE 0 END) AS money_in,
                    SUM(CASE WHEN t.amount_cents < 0 THEN -t.amount_cents ELSE 0 END) AS money_out
             FROM transactions t JOIN accounts a ON a.id = t.account_id
@@ -208,7 +267,11 @@ def summary(conn: sqlite3.Connection, *, since: str | None = "30d", until: str |
         "since": utc(start),
         "until_exclusive": utc(end),
         "accounts": [
-            {"account": untrusted(r["name"]), "currency": r["currency"], "transactions": r["n"], "money_in": fmt(r["money_in"]), "money_out": fmt(r["money_out"])}
+            {
+                "account": untrusted(r["name"]), "account_id": r["account_id"], "currency": r["currency"],
+                "transactions": r["n"], "money_in": fmt(r["money_in"]), "money_out": fmt(r["money_out"]),
+            }
             for r in rows
         ],
+        **({"matched_accounts": matched_accounts(conn, ids)} if ids is not None else {}),
     }

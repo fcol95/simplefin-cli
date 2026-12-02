@@ -124,10 +124,14 @@ def cmd_accounts(args) -> int:
 def cmd_transactions(args) -> int:
     with db.session() as conn:
         auto_sync(conn, args)
-        rows = queries.transactions(
+        page = queries.transaction_page(
             conn, account=args.account, since=args.since, until=args.until, search=args.search,
             min_amount=args.min, max_amount=args.max, pending=True if args.pending else None, limit=args.limit,
         )
+    rows = page["transactions"]
+    if page["truncated"]:
+        hint = "raise --limit" if args.limit < 5000 else "narrow --since/--until"
+        print(f"Showing the newest {page['returned']}; more match ({hint}).", file=sys.stderr)
     if not args.json:
         for r in rows:
             r["date"] = (r["date"] or "")[:10]

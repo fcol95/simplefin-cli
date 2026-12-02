@@ -53,18 +53,21 @@ def list_transactions(
     max_amount: str | None = None,
     pending: bool | None = None,
     limit: int = 100,
-) -> list[dict]:
+) -> dict:
     """List transactions, newest first.
 
-    account: account id or part of its name. since/until: YYYY-MM-DD (UTC days, both inclusive)
+    account: account id, exact name, or part of a name (the most specific match wins; the accounts
+    used are listed in matched_accounts). since/until: YYYY-MM-DD (UTC days, both inclusive)
     or e.g. "90d".
     search: matches description, payee or memo. min_amount/max_amount: signed amounts,
     e.g. max_amount="-100" for charges of $100 or more. pending: only pending (true) or posted (false).
+    limit: at most 1000. If truncated is true there are more matches: narrow the dates or raise
+    limit before totalling anything.
     """
     with db.session() as conn:
-        return queries.transactions(
+        return queries.transaction_page(
             conn, account=account, since=since, until=until, search=search,
-            min_amount=min_amount, max_amount=max_amount, pending=pending, limit=limit,
+            min_amount=min_amount, max_amount=max_amount, pending=pending, limit=limit, max_limit=1000,
         )
 
 
