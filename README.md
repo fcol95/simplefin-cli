@@ -64,7 +64,7 @@ Set `SIMPLEFIN_AUTO_SYNC_HOURS` to change the 12 hours (values under 3 still wai
 | Tool | What it does |
 |---|---|
 | `list_accounts` | Accounts with institution, balance and balance date |
-| `list_transactions` | Newest first. Filters: `account` (id or part of name), `since`/`until` (`YYYY-MM-DD` or `30d`), `search`, `min_amount`/`max_amount`, `pending`, `limit` |
+| `list_transactions` | Newest first. Filters: `account` (id or part of name), `since`/`until` (`YYYY-MM-DD` as a UTC day, `until` inclusive, or `30d`), `search`, `min_amount`/`max_amount`, `pending`, `limit` |
 | `summarize_cash_flow` | Money in and out per account over a period |
 | `get_balance_history` | Balance recorded at each sync |
 | `find_recurring_charges` | Subscriptions, bills and installment fees that repeat: cadence, amount, monthly and yearly cost, next expected charge, confidence, and the total per month |
@@ -80,7 +80,7 @@ Every command accepts `--json`.
 simplefin status                                 # connected? last sync, quota used
 simplefin sync [--days N] [--force]              # --force skips the local 20/day budget
 simplefin accounts                               # read commands auto-sync stale data; --no-sync to skip
-simplefin transactions [--account chase] [--since 30d] [--until 2026-10-01]
+simplefin transactions [--account chase] [--since 30d] [--until 2026-10-01]   # --until includes Oct 1
                        [--search uber] [--min -500] [--max -100] [--pending] [--limit 100]
 simplefin summary [--since 30d] [--account chase]
 simplefin balances <account> [--since 90d]

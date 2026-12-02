@@ -1,4 +1,5 @@
 import datetime as dt
+import re
 import sqlite3
 from decimal import Decimal, InvalidOperation
 
@@ -7,8 +8,16 @@ from .client import SimpleFINError, sanitize, untrusted
 TX_DATE = "COALESCE(NULLIF(t.posted, 0), t.transacted_at, t.first_seen)"
 
 
-def parse_date(value: str | None) -> int | None:
-    """Accepts YYYY-MM-DD, an ISO datetime, or a relative 'Nd' (N days ago)."""
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_date(value: str | None, *, end: bool = False) -> int | None:
+    """Accepts YYYY-MM-DD, an ISO datetime, or a relative 'Nd' (N days ago).
+
+    A bare YYYY-MM-DD is a UTC calendar day, the way SimpleFIN dates transactions (and the way
+    budgeting apps such as Actual import them). With end=True it is inclusive: the bound becomes
+    the start of the next day. A datetime without a zone is local time, and is used as given.
+    """
     if not value:
         return None
     value = value.strip()
@@ -18,15 +27,34 @@ def parse_date(value: str | None) -> int | None:
         parsed = dt.datetime.fromisoformat(value)
     except ValueError:
         raise SimpleFINError(f"Invalid date {value!r}: use YYYY-MM-DD or e.g. 30d") from None
-    if parsed.tzinfo is None:
+    if _DATE_ONLY.match(value):
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        if end:
+            parsed += dt.timedelta(days=1)
+    elif parsed.tzinfo is None:
         parsed = parsed.astimezone()
     return int(parsed.timestamp())
 
 
 def iso(ts: int | None) -> str | None:
+    """A moment (sync time, balance time) in local time."""
     if not ts:
         return None
     return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def day(ts: float | None) -> str | None:
+    """A transaction's calendar day: the UTC date of its timestamp, as SimpleFIN means it."""
+    if not ts:
+        return None
+    return dt.datetime.fromtimestamp(int(ts), dt.timezone.utc).date().isoformat()
+
+
+def utc(ts: int | None) -> str | None:
+    """A query bound, in UTC so it lines up with transaction days."""
+    if ts is None:
+        return None
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat(timespec="seconds")
 
 
 def accounts(conn: sqlite3.Connection) -> list[dict]:
@@ -90,7 +118,7 @@ def transactions(
     if (start := parse_date(since)) is not None:
         where.append(f"{TX_DATE} >= ?")
         params.append(start)
-    if (end := parse_date(until)) is not None:
+    if (end := parse_date(until, end=True)) is not None:
         where.append(f"{TX_DATE} < ?")
         params.append(end)
     if search:
@@ -112,7 +140,7 @@ def transactions(
     params.append(max(1, min(int(limit), 5000)))
     return [
         {
-            "date": iso(r["date"]),
+            "date": day(r["date"]),
             "account": untrusted(r["account_name"]),
             "account_id": r["account_id"],
             "id": r["id"],
@@ -156,7 +184,7 @@ def summary(conn: sqlite3.Connection, *, since: str | None = "30d", until: str |
     if (start := parse_date(since)) is not None:
         where.append(f"{TX_DATE} >= ?")
         params.append(start)
-    if (end := parse_date(until)) is not None:
+    if (end := parse_date(until, end=True)) is not None:
         where.append(f"{TX_DATE} < ?")
         params.append(end)
     rows = conn.execute(
@@ -169,8 +197,8 @@ def summary(conn: sqlite3.Connection, *, since: str | None = "30d", until: str |
     ).fetchall()
     fmt = lambda cents: f"{Decimal(cents or 0) / 100:.2f}"
     return {
-        "since": iso(start),
-        "until": iso(end),
+        "since": utc(start),
+        "until_exclusive": utc(end),
         "accounts": [
             {"account": untrusted(r["name"]), "currency": r["currency"], "transactions": r["n"], "money_in": fmt(r["money_in"]), "money_out": fmt(r["money_out"])}
             for r in rows

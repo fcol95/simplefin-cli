@@ -246,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-sync", action="store_true", help="don't auto-sync stale data first")
     p.add_argument("--account", help="account id or part of its name")
     p.add_argument("--since", default="30d", help="YYYY-MM-DD or e.g. 90d (default 30d)")
-    p.add_argument("--until", help="YYYY-MM-DD, exclusive")
+    p.add_argument("--until", help="YYYY-MM-DD, inclusive (dates are UTC days, as SimpleFIN records them)")
     p.add_argument("--search", help="match description, payee or memo")
     p.add_argument("--min", help="minimum signed amount")
     p.add_argument("--max", help="maximum signed amount (e.g. -100 for charges of $100+)")
@@ -260,8 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("summary", cmd_summary, "money in and out per account")
     p.add_argument("--no-sync", action="store_true", help="don't auto-sync stale data first")
-    p.add_argument("--since", default="30d")
-    p.add_argument("--until")
+    p.add_argument("--since", default="30d", help="YYYY-MM-DD (UTC day) or e.g. 90d (default 30d)")
+    p.add_argument("--until", help="YYYY-MM-DD, inclusive")
     p.add_argument("--account")
 
     p = add("recurring", cmd_recurring, "detect subscriptions and other recurring charges")
@@ -271,8 +271,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-sync", action="store_true", help="don't auto-sync stale data first")
 
     p = add("merchants", cmd_merchants, "spending by merchant, largest first")
-    p.add_argument("--since", default="30d")
-    p.add_argument("--until")
+    p.add_argument("--since", default="30d", help="YYYY-MM-DD (UTC day) or e.g. 90d (default 30d)")
+    p.add_argument("--until", help="YYYY-MM-DD, inclusive")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--transfers", action="store_true", help="include transfers and card payments")
     p.add_argument("--no-sync", action="store_true", help="don't auto-sync stale data first")
