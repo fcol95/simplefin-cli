@@ -172,11 +172,15 @@ def cmd_recurring(args) -> int:
     def render(r):
         table(r["recurring"], [
             ("merchant", "Merchant"), ("kind", "Kind"), ("cadence", "Every"), ("typical_amount", "Amount"),
-            ("monthly_cost", "Per month"), ("last_charged", "Last"), ("next_expected", "Next"),
+            ("currency", "Cur"), ("monthly_cost", "Per month"), ("last_charged", "Last"), ("next_expected", "Next"),
             ("confidence", "Confidence"), ("status", "Status"),
         ])
-        print(f"\nActive total: {r['active_monthly_total']}/month, {r['active_yearly_total']}/year "
-              f"(history from {r['history_from']}).")
+        monthly = r["active_monthly_totals"]
+        yearly = r["active_yearly_totals"]
+        totals = "; ".join(
+            f"{monthly[cur]}/month, {yearly[cur]}/year" + (f" {cur}" if cur else "") for cur in monthly
+        )
+        print(f"\nActive total: {totals or 'none'} (history from {r['history_from']}).")
 
     emit(result, args.json, render)
     return 0
@@ -189,7 +193,8 @@ def cmd_merchants(args) -> int:
             conn, since=args.since, until=args.until, limit=args.limit, include_transfers=args.transfers
         )
     emit(result, args.json, lambda r: table(r["merchants"], [
-        ("merchant", "Merchant"), ("spent", "Spent"), ("transactions", "Count"), ("average", "Average"),
+        ("merchant", "Merchant"), ("spent", "Spent"), ("currency", "Cur"), ("transactions", "Count"),
+        ("average", "Average"),
     ]))
     return 0
 

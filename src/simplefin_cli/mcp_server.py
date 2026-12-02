@@ -99,8 +99,10 @@ def find_recurring_charges(
     """Detect subscriptions, bills and other charges that repeat on a regular cadence.
 
     Returns each series with merchant, kind (subscription, bill, installment plan fee), cadence,
-    typical amount, monthly and yearly cost, last and next expected charge, confidence and status,
-    plus the total monthly cost of active outflows. Card payments and transfers are excluded.
+    typical and latest amount, currency, monthly and yearly cost, last and next expected charge,
+    confidence and status, plus the monthly and yearly cost of active outflows per currency.
+    Series are per account. Card payments and transfers between the user's own accounts are
+    excluded on a best-effort basis (common US and Canadian bank wordings).
     include_inactive adds series that seem to have stopped; include_income adds regular deposits.
     Limited by synced history: yearly charges need over a year of data.
     """
@@ -115,8 +117,9 @@ def find_recurring_charges(
 def top_merchants(
     since: str | None = "30d", until: str | None = None, limit: int = 20, include_transfers: bool = False
 ) -> dict:
-    """Spending grouped by merchant (names normalized across card networks and PayPal/Apple Pay
-    prefixes), largest first. Excludes pending charges, and transfers/card payments by default.
+    """Spending grouped by merchant and currency (names normalized across card networks and
+    PayPal/Apple Pay prefixes), largest first. Excludes pending charges, and transfers/card payments
+    by default (best effort). Amounts are gross outflows: refunds are not netted out.
     since/until: YYYY-MM-DD (UTC days, both inclusive) or e.g. "90d"."""
     with db.session() as conn:
         return recurring.top_merchants(
