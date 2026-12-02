@@ -1,5 +1,6 @@
 import datetime as dt
 import sqlite3
+import unicodedata
 from decimal import Decimal, InvalidOperation
 
 from .client import SimpleFINError
@@ -61,22 +62,35 @@ def to_cents(value: str) -> int:
         raise SimpleFINError(f"Invalid amount {value!r}") from None
 
 
+_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"), "-")
+
+
+def _name_key(text: str) -> str:
+    """An account name as it compares: ignoring case, accents, the kind of dash and runs of
+    spaces, none of which people or agents reliably reproduce. Banks send names like
+    "TS1 TFSA  (1111)" and "PCA \u2013 Everyday", which Markdown shows as "TS1 TFSA (1111)" and
+    people type as "PCA - Everyday"; French names get typed without their accents."""
+    text = unicodedata.normalize("NFKD", text).translate(_DASHES)
+    return " ".join("".join(ch for ch in text if not unicodedata.combining(ch)).casefold().split())
+
+
 def resolve_account_ids(conn: sqlite3.Connection, account: str | None) -> list[str] | None:
-    """Match an account by exact id, then exact name, then name substring (ignoring case).
+    """Match an account by exact id, then exact name, then name substring.
 
     The most specific rule that matches anything wins, so "Chequing" picks the account named
-    exactly that rather than also sweeping in "US Chequing". Case is folded in Python rather than
-    by SQLite (which only folds ASCII), so an accented capital matches its lower-case form.
+    exactly that rather than also sweeping in "US Chequing". Names compare by _name_key, folded in
+    Python rather than by SQLite (which only folds ASCII case).
     """
     account = (account or "").strip()
     if not account:
         return None
     rows = conn.execute("SELECT id, name FROM accounts ORDER BY name").fetchall()
-    wanted = account.casefold()
+    wanted = _name_key(account)
+    shown = {r["id"]: _name_key(r["name"] or "") for r in rows}
     for matches in (
         lambda r: r["id"] == account,
-        lambda r: (r["name"] or "").casefold() == wanted,
-        lambda r: wanted in (r["name"] or "").casefold(),
+        lambda r: shown[r["id"]] == wanted,
+        lambda r: wanted in shown[r["id"]],
     ):
         ids = [r["id"] for r in rows if matches(r)]
         if ids:

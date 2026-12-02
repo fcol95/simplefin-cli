@@ -77,6 +77,16 @@ class AccountMatchTests(QueryTestCase):
         db.store_account_set(self.conn, {"accounts": [acct("A4", "\u00c9pargne avec op\u00e9rations", "CAD", 0)]}, None)
         self.assertEqual(queries.resolve_account_ids(self.conn, "\u00e9pargne"), ["A4"])
 
+    def test_spacing_dashes_and_accents_dont_matter(self):
+        # Names as Desjardins sends them through SimpleFIN Bridge.
+        for i, name in enumerate(("TS1 TFSA  (1111)", "TS1 TFSA - Savings Account (1111)",
+                                  "PCA \u2013 Everyday transaction account (3333)", "\u00c9pargne stable")):
+            db.store_account_set(self.conn, {"accounts": [acct(f"D{i}", name, "CAD", 0)]}, None)
+        self.assertEqual(queries.resolve_account_ids(self.conn, "ts1 tfsa (1111)"), ["D0"])
+        self.assertEqual(queries.resolve_account_ids(self.conn, "PCA - Everyday"), ["D2"])
+        self.assertEqual(queries.resolve_account_ids(self.conn, "PCA \u2014 everyday  transaction"), ["D2"])
+        self.assertEqual(queries.resolve_account_ids(self.conn, "epargne"), ["D3"])
+
     def test_like_wildcards_are_literal(self):
         self.assertEqual(queries.resolve_account_ids(self.conn, "100%_C"), ["A3"])
         self.assertEqual(queries.resolve_account_ids(self.conn, "%"), ["A3"])
