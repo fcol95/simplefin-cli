@@ -66,7 +66,7 @@ Set `SIMPLEFIN_AUTO_SYNC_HOURS` to change the 12 hours (values under 3 still wai
 | `list_transactions` | Newest first. Filters: `account` (id or part of name), `since`/`until` (`YYYY-MM-DD` or `30d`), `search`, `min_amount`/`max_amount`, `pending`, `limit` |
 | `summarize_cash_flow` | Money in and out per account over a period |
 | `get_balance_history` | Balance recorded at each sync |
-| `find_recurring_charges` | Subscriptions, bills and installment fees that repeat: cadence, amount, monthly and yearly cost, next expected charge, confidence, and the total per month |
+| `find_recurring_charges` | Subscriptions, bills and installment fees that repeat: cadence, amount, monthly and yearly cost, next expected charge, confidence, and the total per month for each currency |
 | `top_merchants` | Spending by merchant, with names normalized across PayPal, Apple Pay and processor prefixes; transfers and card payments excluded |
 | `sync_status` | Last sync, requests used today, Bridge errors |
 | `sync_now` | Fetch from SimpleFIN. Refuses within an hour of the last sync |

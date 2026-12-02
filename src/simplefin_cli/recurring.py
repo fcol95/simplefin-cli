@@ -13,21 +13,35 @@ DAY = 86400
 
 # Payment wrappers and processors that prefix the real merchant name.
 _PREFIXES = re.compile(
-    r"^(?:APLPAY|APPLE PAY|GOOGLE \*|GOOGLE|PAYPAL \*|PAYPAL|PP\*|SQ \*|SQ\*|TST\* ?|TST\*|SP \*|SP |"
+    r"^(?:APLPAY|APPLE PAY|GOOGLE \*|GOOGLE\b|PAYPAL \*|PAYPAL\b|PP\*|SQ \*|SQ\*|TST\* ?|TST\*|SP \*|SP |"
     r"DD \*|DOORDASH\*|IC\* ?|PY \*|CKO\*|BT\*|FS \*|WPY\*|POS |ACH |DEBIT |RECURRING |PURCHASE )\s*",
     re.I,
 )
-_US_STATES = set(
+# US states and Canadian provinces/territories, which banks append after the merchant's city.
+_REGIONS = set(
     "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY "
-    "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split()
+    "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC "
+    "AB BC MB NB NL NS NT NU ON PE QC SK YT".split()
 )
 
-# Money moving between the user's own accounts or paying off a card, not spending.
+# Money moving between the user's own accounts or paying off a card, not spending. Payments to
+# other people (Zelle, Interac e-Transfer / Virement Interac) stay in: rent and the like are real
+# spending.
 _TRANSFER = re.compile(
-    r"ONLINE TRANSFER|TRANSFER (TO|FROM)|AUTOPAY|AUTO PAY|PAYMENT[ -]*THANK YOU|MOBILE PAYMENT|"
-    r"ONLINE PAYMENT|PAYMENT RECEIVED|AMERICAN EXPRESS (CREDIT|TRA)|CREDIT CARD PAYMENT|EPAYMENT|EPAY ",
+    r"ONLINE TRANSFER|(?<!E-)\bTRANSFER (TO|FROM)|AUTOPAY|AUTO PAY|PAYMENT[ -]*THANK YOU|MOBILE PAYMENT|"
+    r"ONLINE PAYMENT|PAYMENT RECEIVED|AMERICAN EXPRESS (CREDIT|TRA)|CREDIT CARD PAYMENT|EPAYMENT|EPAY |"
+    # Canadian banks, English and French: "TFR-TO C/C", "Online Banking transfer", "PAYMENT FROM -
+    # *****12*3456" (card side), "Virement entre folios", "Transfert entre comptes",
+    # "Paiement Visa Desjardins", "Paiement facture - AccesD Internet /Visa Desjardins",
+    # "PAIEMENT - MERCI".
+    r"\bTFR-|ONLINE BANKING TRANSFER|^PAYMENT FROM\b|\bVIREMENT ENTRE\b|\bTRANSFERT ENTRE\b|"
+    r"PAIEMENT[ -]*MERCI|PAIEMENT (CARTE (DE )?CR[E\u00c9]DIT|VISA|MASTERCARD|MC\b|AMEX|AMERICAN EXPRESS)|"
+    r"^PAIEMENT FACTURE\b.*/\s*(VISA|MASTERCARD|MC|AMEX|AMERICAN EXPRESS)\b",
     re.I,
 )
+# Desjardins bill payments name the payee after a slash: "Paiement facture - AccesD Internet
+# /Hydro-Quebec". Without this every bill would share one merchant name.
+_BILL_PAYMENT = re.compile(r"^PAIEMENT FACTURE\b.*/\s*(\S.*)$", re.I)
 # Card-present (tap to pay) purchases are almost never subscriptions.
 _CARD_PRESENT = re.compile(r"^(APLPAY|APPLE PAY)\b", re.I)
 
@@ -46,6 +60,8 @@ def merchant_key(description: str) -> str:
     'PAYPAL *AUTODESK 4029357733 CA' -> 'AUTODESK', 'AplPay CHICK-FIL-A #JACKSONVILLE FL' -> 'CHICK-FIL-A'.
     """
     text = description.upper().strip()
+    if bill := _BILL_PAYMENT.match(text):
+        text = bill.group(1)
     for _ in range(3):
         stripped = _PREFIXES.sub("", text)
         if stripped == text:
@@ -56,10 +72,13 @@ def merchant_key(description: str) -> str:
         token = raw.strip(".,;:*")
         if not token or token.startswith("#"):
             continue
-        if sum(ch.isdigit() for ch in token) >= 3:  # phone numbers, store and reference ids
+        # Phone numbers, store and reference ids; but a short number that starts the name is
+        # part of it (407 ETR). Store numbers usually carry a leading zero, so those still go.
+        leading_name_number = not tokens and token.isdigit() and len(token) <= 4 and not token.startswith("0")
+        if sum(ch.isdigit() for ch in token) >= 3 and not leading_name_number:
             continue
         tokens.append(token)
-    while len(tokens) > 1 and tokens[-1] in _US_STATES:
+    while len(tokens) > 1 and tokens[-1] in _REGIONS:
         tokens.pop()
     # Domains like APPLE.COM/BILL keep only the domain.
     tokens = [re.sub(r"(\.COM|\.NET|\.IO|\.AI|\.CO)/.*$", r"\1", t) for t in tokens]
@@ -76,7 +95,8 @@ def _rows(conn: sqlite3.Connection, start: int | None, end: int | None) -> list[
         where.append(f"{TX_DATE} < ?")
         params.append(end)
     return conn.execute(
-        f"""SELECT t.description, t.payee, t.memo, t.amount_cents, {TX_DATE} AS date, a.name AS account
+        f"""SELECT t.description, t.payee, t.memo, t.amount_cents, {TX_DATE} AS date, a.name AS account,
+                   t.account_id, COALESCE(a.currency, '') AS currency
             FROM transactions t JOIN accounts a ON a.id = t.account_id
             WHERE {' AND '.join(where)} ORDER BY date""",
         params,
@@ -89,6 +109,70 @@ def is_transfer(row: sqlite3.Row) -> bool:
 
 def _money(cents: float) -> str:
     return f"{Decimal(round(cents)) / 100:.2f}"
+
+
+def _reference_times(conn: sqlite3.Connection) -> dict[str, float]:
+    """Per account, the time to judge "still active" against: when the bank last refreshed that
+    account (its balance date), not the wall clock. Otherwise a connection that stopped updating,
+    or weeks of failed syncs, would make every subscription on it look cancelled."""
+    now = time.time()
+    return {
+        r["id"]: min(now, r["balance_date"]) if r["balance_date"] else now
+        for r in conn.execute("SELECT id, balance_date FROM accounts")
+    }
+
+
+_NOMINAL = {name: (nominal, band) for name, nominal, band in CADENCES}
+
+
+def _continue_after_price_change(
+    hit: dict, bucket: list[sqlite3.Row], charges: list[sqlite3.Row], now: float
+) -> list[sqlite3.Row]:
+    """Extend an exact-price series with the charges that follow it at a new, steady price.
+
+    A price increase ends the old series; the new price may have been charged only once so far.
+    The later charges must come one cadence after the old series and after each other, and agree
+    with each other within 2%, so an in-app purchase or a separate add-on doesn't count.
+    Returns the charges it took over (empty when there was no price change).
+    """
+    nominal, (low, high) = _NOMINAL[hit["cadence"]]
+    old_amount = statistics.median(abs(c["amount_cents"]) for c in bucket)
+    last = max(c["date"] for c in bucket)
+    later = sorted((c for c in charges if c["date"] > last), key=lambda c: c["date"])
+    if not later:
+        return []
+    new_amount = abs(later[0]["amount_cents"])
+    if abs(new_amount - old_amount) > old_amount * 0.25 or new_amount == old_amount:
+        return []
+
+    def at_new_price(c: sqlite3.Row) -> bool:
+        return abs(abs(c["amount_cents"]) - new_amount) <= max(50, new_amount * 0.02)
+
+    # The new price must start after the old one stopped: if it was also charged while the old
+    # series ran, it's a second subscription at the same merchant, not a price change.
+    if any(at_new_price(c) for c in charges if c["date"] <= last):
+        return []
+    previous = last
+    for c in later:
+        gap = (c["date"] - previous) / DAY
+        if not low <= gap <= high or not at_new_price(c):
+            return []
+        previous = c["date"]
+    newest = later[-1]
+    next_expected = newest["date"] + nominal * DAY
+    hit.update({
+        "previous_amount": hit["typical_amount"],
+        "typical_amount": _money(new_amount),
+        "latest_amount": _money(abs(newest["amount_cents"])),
+        "monthly_cost": _money(new_amount * 30.44 / nominal),
+        "yearly_cost": _money(new_amount * 365.25 / nominal),
+        "occurrences": hit["occurrences"] + len(later),
+        "last_charged": iso(int(newest["date"]))[:10],
+        "next_expected": iso(int(next_expected))[:10],
+        "status": "active" if (now - next_expected) / DAY <= max(7, nominal * 0.5) else "possibly cancelled",
+        "example": newest["description"],
+    })
+    return later
 
 
 def _cadence_for(intervals: list[float]) -> tuple[str, float] | None:
@@ -135,8 +219,8 @@ def _evaluate(
         return None
     name, nominal = cadence
     frequent = name in ("weekly", "biweekly")
-    # Two visits a week apart is a habit, not a subscription.
-    if frequent and (occurrences < 3 or cv > 0.12):
+    # A few visits a week apart is a habit (the Friday coffee), not a subscription.
+    if frequent and (occurrences < 4 or cv > 0.12):
         return None
     # Tap-to-pay purchases are shopping unless identical and monthly or longer (a membership
     # paid in person). A loose cluster at a merchant that mostly charges other amounts is too.
@@ -148,13 +232,14 @@ def _evaluate(
     next_expected = last + nominal * DAY
     active = (now - next_expected) / DAY <= max(7, nominal * 0.5)
     typical = statistics.median(amounts)
-    if occurrences >= 3 and cv <= 0.05:
+    if occurrences >= (6 if frequent else 3) and cv <= 0.05:
         confidence = "high"
     elif occurrences >= 3 or cv <= 0.02:
         confidence = "medium"
     else:
         confidence = "low"
-    example = max(matched, key=lambda c: c["date"])["description"]
+    latest = max(matched, key=lambda c: c["date"])
+    example = latest["description"]
     if example.upper().startswith("PLAN FEE"):
         kind = "installment plan fee"
     elif cv > 0.05:
@@ -165,6 +250,8 @@ def _evaluate(
         "kind": kind,
         "cadence": name,
         "typical_amount": _money(typical),
+        "latest_amount": _money(abs(latest["amount_cents"])),
+        "currency": latest["currency"],
         "amount_varies": cv > 0.05,
         "monthly_cost": _money(typical * 30.44 / nominal),
         "yearly_cost": _money(typical * 365.25 / nominal),
@@ -188,26 +275,36 @@ def find_recurring(
     include_income: bool = False,
 ) -> dict:
     """Detect charges that repeat on a regular cadence with a consistent amount."""
-    now = time.time()
+    reference = _reference_times(conn)
     rows = _rows(conn, parse_date(since), None)
-    groups: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+    # Per account: the same subscription on two cards (or two family plans) is two series, and
+    # interleaving them would hide both behind irregular intervals.
+    groups: dict[tuple[str, str, str], list[sqlite3.Row]] = defaultdict(list)
     for r in rows:
         if r["amount_cents"] == 0 or (r["amount_cents"] > 0 and not include_income) or is_transfer(r):
             continue
         direction = "out" if r["amount_cents"] < 0 else "in"
-        groups[(merchant_key(r["payee"] or r["description"]), direction)].append(r)
+        groups[(merchant_key(r["payee"] or r["description"]), r["account_id"], direction)].append(r)
 
     results = []
-    for (merchant, direction), charges in groups.items():
+    for (merchant, account_id, direction), charges in groups.items():
         if len(charges) < max(2, min_occurrences):
             continue
+        now = reference.get(account_id, time.time())
         # First look for exact-price series (one merchant can bill several subscriptions, e.g.
         # Apple or Google); fall back to a looser cluster for bills that vary (utilities, phone).
-        found = []
+        fixed = []
         for bucket in _fixed_buckets(charges):
             hit = _evaluate(bucket, charges, now, min_occurrences, fixed=True)
             if hit:
-                found.append(hit)
+                fixed.append((bucket, hit))
+        # A series followed by steady charges at a new price is one subscription after a price
+        # change; drop any series made only of the charges it took over.
+        taken: set[int] = set()
+        for bucket, hit in fixed:
+            if not any(id(c) in taken for c in bucket):
+                taken.update(id(c) for c in _continue_after_price_change(hit, bucket, charges, now))
+        found = [hit for bucket, hit in fixed if not all(id(c) in taken for c in bucket)]
         if not found:
             amounts = [abs(c["amount_cents"]) for c in charges]
             median_amount = statistics.median(amounts)
@@ -228,11 +325,19 @@ def find_recurring(
     data_start = conn.execute(f"SELECT MIN({TX_DATE}) FROM transactions t").fetchone()[0]
     return {
         "recurring": results,
-        "active_monthly_total": _money(sum(float(r["monthly_cost"]) * 100 for r in outflows)),
-        "active_yearly_total": _money(sum(float(r["yearly_cost"]) * 100 for r in outflows)),
+        # Per currency: adding CAD and USD charges together would give a meaningless number.
+        "active_monthly_totals": _totals_by_currency(outflows, "monthly_cost"),
+        "active_yearly_totals": _totals_by_currency(outflows, "yearly_cost"),
         "history_from": iso(data_start)[:10] if data_start else None,
         "note": "Yearly and quarterly charges need history longer than one period to be detected.",
     }
+
+
+def _totals_by_currency(series: list[dict], field: str) -> dict[str, str]:
+    cents: dict[str, int] = defaultdict(int)
+    for s in series:
+        cents[s["currency"]] += round(Decimal(s[field]) * 100)
+    return {currency: _money(total) for currency, total in sorted(cents.items())}
 
 
 def top_merchants(
@@ -243,14 +348,18 @@ def top_merchants(
     limit: int = 20,
     include_transfers: bool = False,
 ) -> dict:
-    """Spending (outflows, excluding pending and transfers) grouped by normalized merchant."""
+    """Spending (outflows, excluding pending and transfers) grouped by normalized merchant and
+    currency: the same merchant charged in CAD and USD is two lines, never one mixed total."""
     start, end = parse_date(since), parse_date(until)
-    totals: dict[str, dict] = {}
+    totals: dict[tuple[str, str], dict] = {}
     for r in _rows(conn, start, end):
         if r["amount_cents"] >= 0 or (not include_transfers and is_transfer(r)):
             continue
         key = merchant_key(r["payee"] or r["description"])
-        entry = totals.setdefault(key, {"merchant": key, "cents": 0, "transactions": 0, "accounts": set()})
+        entry = totals.setdefault(
+            (key, r["currency"]),
+            {"merchant": key, "currency": r["currency"], "cents": 0, "transactions": 0, "accounts": set()},
+        )
         entry["cents"] += -r["amount_cents"]
         entry["transactions"] += 1
         entry["accounts"].add(r["account"])
@@ -261,6 +370,7 @@ def top_merchants(
         "merchants": [
             {
                 "merchant": e["merchant"],
+                "currency": e["currency"],
                 "spent": _money(e["cents"]),
                 "transactions": e["transactions"],
                 "average": _money(e["cents"] / e["transactions"]),
