@@ -63,7 +63,7 @@ def cmd_claim(args) -> int:
         token = getpass.getpass("SimpleFIN setup token (input hidden): ")
     if not args.replace and client.load_access_url():
         raise client.SimpleFINError("An access URL is already stored. Pass --replace to overwrite it.")
-    access_url = client.claim_access_url(token)
+    access_url = client.claim_access_url(token, allow_any_host=args.any_host)
     try:
         client.save_access_url(access_url)
     except Exception:
@@ -233,6 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("claim", cmd_claim, "exchange a setup token for an access URL (stored in Keychain)")
     p.add_argument("--stdin", action="store_true", help="read the token from stdin instead of a hidden prompt")
     p.add_argument("--replace", action="store_true", help="overwrite an existing stored access URL")
+    p.add_argument("--any-host", action="store_true", help="accept a setup token for a bridge outside simplefin.org")
 
     p = add("sync", cmd_sync, "fetch new data from SimpleFIN Bridge (uses the ~24/day quota)")
     p.add_argument("--days", type=int, help="backfill this many days (one request per 45 days)")
