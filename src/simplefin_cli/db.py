@@ -109,6 +109,7 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     _add_column(conn, "sync_runs", "complete", "INTEGER NOT NULL DEFAULT 0")
     _add_column(conn, "accounts", "last_seen", "INTEGER")
+    _add_column(conn, "sync_runs", "problems", "TEXT")
     return conn
 
 
@@ -194,7 +195,27 @@ def problem_scopes(data: dict) -> tuple[set[str], set[str], bool]:
     # always carry an `errlist` key, even when empty.)
     if "errlist" not in data and data.get("errors"):
         unscoped = True
-    return accounts, connections, unscoped
+    return accounts, _resolve_connection_ids(data, connections), unscoped
+
+
+def _resolve_connection_ids(data: dict, reported: set[str]) -> set[str]:
+    """The connection ids in this response that the reported ones refer to.
+
+    The Bridge has been seen reporting a connection error as "MBR-ab12..." while the same
+    connection's accounts and entry in `connections` say "MX-MBR-ab12...", so a reported id also
+    matches a known one that ends with "-<id>" (and the other way round).
+    """
+    if not reported:
+        return reported
+    known = {c.get("conn_id") for c in data.get("connections") or [] if isinstance(c, dict)}
+    known |= {a.get("conn_id") for a in data.get("accounts") or [] if isinstance(a, dict)}
+    resolved = set(reported)
+    for k in known:
+        if isinstance(k, str) and k and any(
+            isinstance(r, str) and (k.endswith("-" + r) or r.endswith("-" + k)) for r in reported
+        ):
+            resolved.add(k)
+    return resolved
 
 
 def has_data_errors(data: dict) -> bool:

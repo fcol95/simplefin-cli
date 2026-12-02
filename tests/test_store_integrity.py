@@ -82,6 +82,19 @@ class PendingCleanupTests(DbTestCase):
         self.assertEqual(self.ids(), ["hold"])
         self.assertEqual(len(result["skipped"]), 1)
 
+    def test_connection_error_under_a_shorter_id_keeps_pending(self):
+        # Seen live: the Bridge reported "MBR-..." for a connection whose accounts say "MX-MBR-...".
+        first = {"accounts": [account([txn("hold", pending=True)], conn_id="MX-MBR-1")]}
+        db.store_account_set(self.conn, first, WINDOW)
+        broken = {
+            "errlist": [{"code": "con.auth", "msg": "credentials", "conn_id": "MBR-1"}],
+            "connections": [{"conn_id": "MX-MBR-1", "name": "Bank"}],
+            "accounts": [account([], conn_id="MX-MBR-1")],
+        }
+        db.store_account_set(self.conn, broken, WINDOW)
+        self.assertEqual(self.ids(), ["hold"])
+        self.assertEqual(db.problem_scopes(broken)[1], {"MBR-1", "MX-MBR-1"})
+
     def test_non_dict_errlist_entry_tolerated(self):
         data = {"errlist": ["oops"], "accounts": [account([])]}
         db.store_account_set(self.conn, data, WINDOW)
@@ -172,6 +185,33 @@ class StaleAccountTests(DbTestCase):
     def test_no_complete_sync_means_nothing_stale(self):
         db.store_account_set(self.conn, {"accounts": [account()]}, None)
         self.assertFalse(queries.accounts(self.conn)[0]["stale"])
+
+    def _sync(self, data):
+        with mock.patch.object(client, "fetch_accounts", return_value=data):
+            sync_mod.sync(self.conn, ACCESS, force=True)
+        # Later syncs happen later: keep whole-second timestamps apart.
+        self.conn.execute("UPDATE accounts SET last_seen=last_seen-100")
+        self.conn.execute("UPDATE sync_runs SET started_at=started_at-100, finished_at=finished_at-100")
+        self.conn.commit()
+
+    def test_error_on_another_connection_does_not_hide_a_removed_account(self):
+        broken = {"errlist": [{"code": "con.auth", "msg": "credentials", "conn_id": "BROKER"}]}
+        bank = [account(id="OLD", conn_id="BANK"), account(id="NEW", conn_id="BANK")]
+        self._sync({**broken, "accounts": bank + [account(id="INV", conn_id="BROKER")]})
+        self._sync({**broken, "accounts": bank[1:] + [account(id="INV", conn_id="BROKER")]})
+        stale = {a["id"]: a["stale"] for a in queries.accounts(self.conn)}
+        self.assertEqual(stale, {"OLD": True, "NEW": False, "INV": False})
+
+    def test_accounts_of_a_broken_connection_are_not_judged_by_absence(self):
+        self._sync({"errlist": [], "accounts": [account(id="INV", conn_id="BROKER"), account(id="NEW", conn_id="BANK")]})
+        broken = {"errlist": [{"code": "con.auth", "msg": "credentials", "conn_id": "BROKER"}]}
+        self._sync({**broken, "accounts": [account(id="NEW", conn_id="BANK")]})
+        self.assertFalse(any(a["stale"] for a in queries.accounts(self.conn)))
+
+    def test_unplaceable_error_falls_back_to_the_last_complete_sync(self):
+        self._sync({"errlist": [], "accounts": [account(id="OLD"), account(id="NEW")]})
+        self._sync({"errors": ["something went wrong"], "accounts": [account(id="NEW")]})  # protocol v1
+        self.assertFalse(any(a["stale"] for a in queries.accounts(self.conn)))
 
     def test_migration_adds_last_seen_idempotently(self):
         db._add_column(self.conn, "accounts", "last_seen", "INTEGER")
