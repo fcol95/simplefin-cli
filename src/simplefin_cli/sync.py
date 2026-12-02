@@ -185,11 +185,12 @@ def sync(
             counts = db.store_account_set(conn, data, (window_start, window_end))
             totals["new"] += counts["new"]
             totals["updated"] += counts["updated"]
-            accounts.update(a["id"] for a in data.get("accounts") or [])
-            for message in db.collect_errors(data):
+            accounts.update(a["id"] for a in data.get("accounts") or [] if isinstance(a, dict) and a.get("id"))
+            for message in db.collect_errors(data) + counts["skipped"]:
                 if message not in errors:
                     errors.append(message)
     except Exception as exc:
+        conn.rollback()  # drop a half-stored window rather than committing it with the error row
         conn.execute(
             "UPDATE sync_runs SET finished_at=?, ok=0, errors=? WHERE id=?",
             (int(time.time()), json.dumps(errors + [client.sanitize(exc)]), run_id),

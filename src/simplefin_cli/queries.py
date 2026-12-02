@@ -30,8 +30,15 @@ def iso(ts: int | None) -> str | None:
 
 
 def accounts(conn: sqlite3.Connection) -> list[dict]:
+    # An account the Bridge left out of the latest complete sync was removed or re-linked under a
+    # new id there; its balance here is frozen and it would double up with its replacement.
+    row = conn.execute(
+        "SELECT started_at FROM sync_runs WHERE ok=1 AND complete=1 ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    last_complete = row[0] if row else None
     rows = conn.execute(
         """SELECT a.id, a.name, a.currency, a.balance, a.available_balance, a.balance_date,
+                  COALESCE(a.last_seen, a.updated_at) AS last_seen,
                   c.name AS connection, COALESCE(c.org_name, c.org_url) AS institution
            FROM accounts a LEFT JOIN connections c ON c.conn_id = a.conn_id
            ORDER BY institution, a.name"""
@@ -46,6 +53,7 @@ def accounts(conn: sqlite3.Connection) -> list[dict]:
             "balance": r["balance"],
             "available_balance": r["available_balance"],
             "balance_date": iso(r["balance_date"]),
+            "stale": bool(last_complete and r["last_seen"] and r["last_seen"] < last_complete),
         }
         for r in rows
     ]

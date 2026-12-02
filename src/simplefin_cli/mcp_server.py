@@ -28,7 +28,11 @@ mcp = FastMCP(
 
 @mcp.tool()
 def list_accounts() -> list[dict]:
-    """List every synced account with institution, current balance and balance date."""
+    """List every synced account with institution, current balance and balance date.
+
+    stale=true means the Bridge left the account out of the latest complete sync (it was removed
+    or re-linked under a new id), so its balance is frozen; don't count it alongside the others.
+    """
     with db.session() as conn:
         return queries.accounts(conn)
 
