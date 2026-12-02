@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 from decimal import Decimal
 
+from . import queries
 from .client import untrusted
 from .queries import TX_DATE, day, parse_date, utc
 
@@ -115,10 +116,15 @@ def _money(cents: float) -> str:
 def _reference_times(conn: sqlite3.Connection) -> dict[str, float]:
     """Per account, the time to judge "still active" against: when the bank last refreshed that
     account (its balance date), not the wall clock. Otherwise a connection that stopped updating,
-    or weeks of failed syncs, would make every subscription on it look cancelled."""
+    or weeks of failed syncs, would make every subscription on it look cancelled.
+
+    An account the Bridge no longer returns (stale: closed, or re-linked under a new id) is judged
+    against the wall clock instead, so its subscriptions don't stay "active" forever.
+    """
     now = time.time()
+    stale_ids = {a["id"] for a in queries.accounts(conn) if a["stale"]}
     return {
-        r["id"]: min(now, r["balance_date"]) if r["balance_date"] else now
+        r["id"]: now if r["id"] in stale_ids or not r["balance_date"] else min(now, r["balance_date"])
         for r in conn.execute("SELECT id, balance_date FROM accounts")
     }
 
