@@ -236,7 +236,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--any-host", action="store_true", help="accept a setup token for a bridge outside simplefin.org")
 
     p = add("sync", cmd_sync, "fetch new data from SimpleFIN Bridge (uses the ~24/day quota)")
-    p.add_argument("--days", type=int, help="backfill this many days (one request per 45 days)")
+    p.add_argument(
+        "--days", type=int,
+        help="backfill this many days; one request per 45 days, counting one day ahead (44 days = 1 request, 89 = 2)",
+    )
     p.add_argument("--force", action="store_true", help="ignore the local daily request budget")
 
     p = add("accounts", cmd_accounts, "list accounts and balances")

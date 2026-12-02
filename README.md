@@ -25,7 +25,7 @@ Data is synced into a local SQLite database, and every query reads that copy. Sy
 3. **Load history:**
 
    ```sh
-   simplefin sync --days 365   # one request per 45 days of history
+   simplefin sync --days 365   # 9 requests: one per 45 days of history
    simplefin accounts          # check every account shows up
    ```
 
