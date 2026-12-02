@@ -124,17 +124,31 @@ def sync_now() -> dict:
     if not access_url:
         return {"error": "Not connected. The user must run `simplefin claim` in a terminal."}
     with db.session() as conn:
-        if sync_mod.recent_attempt(conn, 600):
-            return {"skipped": True, "reason": "Another sync started in the last 10 minutes; check sync_status shortly."}
         last = sync_mod.last_successful_sync(conn)
-        if last and time.time() - last["finished_at"] < MIN_SYNC_INTERVAL:
+        if last and 0 <= time.time() - last["finished_at"] < MIN_SYNC_INTERVAL:
             return {
                 "skipped": True,
                 "reason": "Last sync was under an hour ago; the Bridge only refreshes about daily.",
                 "last_successful_sync": queries.iso(last["finished_at"]),
             }
+        if (until := sync_mod.paused_until(conn)) is not None:
+            return {
+                "skipped": True,
+                "reason": "Syncing is paused because the Bridge rejected the credentials or asked for "
+                "payment. Once that's fixed at bridge.simplefin.org, the user can run `simplefin sync` "
+                "in a terminal (or `simplefin claim` with a new token).",
+                "paused_until": queries.iso(until),
+            }
+        try:  # check the budget first, so a refusal doesn't hold the lease and block auto-sync
+            sync_mod.check_quota(conn, len(sync_mod.plan_windows(conn, None)))
+        except client.SimpleFINError as exc:
+            return {"error": client.sanitize(exc)}
+        # Claim the shared lease atomically, so this can't race the background sync thread or
+        # another MCP server into sending duplicate requests.
+        if not sync_mod.claim_sync_lease(conn, 600):
+            return {"skipped": True, "reason": "Another sync started in the last 10 minutes; check sync_status shortly."}
         try:
-            result = sync_mod.sync(conn, access_url)
+            result = sync_mod.sync(conn, access_url, _lease_held=True)
         except client.SimpleFINError as exc:
             return {"error": client.sanitize(exc)}
     result["window_start"] = queries.iso(result["window_start"])

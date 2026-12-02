@@ -21,15 +21,15 @@ class QuotaExceeded(client.SimpleFINError):
     pass
 
 
+# The latest run is the one written last (highest id), not the one with the highest finished_at:
+# a run recorded while the clock was ahead would otherwise hide every real run after it.
 def last_successful_sync(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    return conn.execute(
-        "SELECT * FROM sync_runs WHERE ok=1 ORDER BY finished_at DESC LIMIT 1"
-    ).fetchone()
+    return conn.execute("SELECT * FROM sync_runs WHERE ok=1 ORDER BY id DESC LIMIT 1").fetchone()
 
 
 def last_complete_sync(conn: sqlite3.Connection) -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT * FROM sync_runs WHERE ok=1 AND complete=1 ORDER BY finished_at DESC LIMIT 1"
+        "SELECT * FROM sync_runs WHERE ok=1 AND complete=1 ORDER BY id DESC LIMIT 1"
     ).fetchone()
 
 
@@ -44,11 +44,16 @@ def auto_sync_interval() -> int:
 
 
 def claim_sync_lease(conn: sqlite3.Connection, min_gap: int) -> bool:
-    """Atomically claim the right to sync if nobody claimed it in the last `min_gap` seconds."""
+    """Atomically claim the right to sync if nobody claimed it in the last `min_gap` seconds.
+
+    A lease may sit up to a day in the future (the back-off after a revoked token); one further
+    out can only come from a clock that was wrong, and is ignored rather than blocking forever.
+    """
     now = int(time.time())
     conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('sync_lease', 0)")
     claimed = conn.execute(
-        "UPDATE meta SET value=? WHERE key='sync_lease' AND value <= ?", (now, now - min_gap)
+        "UPDATE meta SET value=? WHERE key='sync_lease' AND (value <= ? OR value > ?)",
+        (now, now - min_gap, now + DAY),
     ).rowcount == 1
     conn.commit()
     return claimed
@@ -59,7 +64,10 @@ def is_stale(conn: sqlite3.Connection, interval: int | None = None) -> bool:
     if interval <= 0:
         return False
     last = last_successful_sync(conn)
-    return last is None or time.time() - last["finished_at"] >= interval
+    if last is None:
+        return True
+    age = time.time() - last["finished_at"]
+    return age >= interval or age < 0  # a sync "from the future" means the clock was wrong
 
 
 def maybe_sync(conn: sqlite3.Connection) -> dict | None:
@@ -81,21 +89,36 @@ def maybe_sync(conn: sqlite3.Connection) -> dict | None:
         # Won't fix itself: back off a day instead of retrying every few hours. `claim` resets this.
         next_try = int(time.time()) + DAY
         conn.execute("UPDATE meta SET value=? WHERE key='sync_lease'", (next_try - AUTO_SYNC_RETRY_SECONDS,))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('sync_paused_until', ?)", (next_try,))
         conn.commit()
         return {"error": client.sanitize(exc)}
     except client.SimpleFINError as exc:
         return {"error": client.sanitize(exc)}
 
 
-def recent_attempt(conn: sqlite3.Connection, within: int) -> bool:
-    """True if any process started (or is running) a sync in the last `within` seconds."""
-    row = conn.execute("SELECT value FROM meta WHERE key='sync_lease'").fetchone()
-    return bool(row and row[0] and 0 <= time.time() - row[0] < within)
+def paused_until(conn: sqlite3.Connection) -> int | None:
+    """When auto-sync backed off after the Bridge refused access or asked for payment, until when."""
+    row = conn.execute("SELECT value FROM meta WHERE key='sync_paused_until'").fetchone()
+    now = time.time()
+    if row and row[0] and now < row[0] <= now + 2 * DAY:
+        return row[0]
+    return None
 
 
 def reset_lease(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('sync_lease', 0)")
+    conn.execute("DELETE FROM meta WHERE key='sync_paused_until'")
     conn.commit()
+
+
+def check_quota(conn: sqlite3.Connection, requests: int) -> None:
+    used = db.requests_last_24h(conn)
+    if used + requests > DAILY_BUDGET:
+        raise QuotaExceeded(
+            f"{used} SimpleFIN requests in the last 24h; this sync needs {requests} more and the "
+            f"local budget is {DAILY_BUDGET}/day (the Bridge disables tokens that keep exceeding ~24/day). "
+            "Try later, or pass --force."
+        )
 
 
 def start_background_sync(check_every: int = 600) -> threading.Thread | None:
@@ -127,9 +150,13 @@ def plan_windows(conn: sqlite3.Connection, backfill_days: int | None) -> list[tu
             raise client.SimpleFINError("--days must be at least 1")
         start = now - backfill_days * DAY
     elif (last := last_complete_sync(conn)) is not None:
-        # Resume from the last sync with no account/connection errors, so gaps get re-fetched,
-        # but never reach back more than two windows on a routine sync.
-        start = max(last["finished_at"] - OVERLAP_DAYS * DAY, end - 2 * WINDOW_DAYS * DAY)
+        # Always re-read at least one full window: it costs the same single request as a short
+        # one, and catches transactions that reach the Bridge days after their posted date
+        # (late settlements, back-dated postings, a connection that quietly stopped refreshing).
+        # Reach further back to the last sync with no account/connection errors, so gaps get
+        # re-fetched, but never more than two windows on a routine sync.
+        resume = min(last["finished_at"], now) - OVERLAP_DAYS * DAY
+        start = max(min(resume, end - WINDOW_DAYS * DAY), end - 2 * WINDOW_DAYS * DAY)
     else:
         start = end - WINDOW_DAYS * DAY
     windows = []
@@ -150,13 +177,8 @@ def sync(
     _lease_held: bool = False,
 ) -> dict:
     windows = plan_windows(conn, backfill_days)
-    used = db.requests_last_24h(conn)
-    if not force and used + len(windows) > DAILY_BUDGET:
-        raise QuotaExceeded(
-            f"{used} SimpleFIN requests in the last 24h; this sync needs {len(windows)} more and the "
-            f"local budget is {DAILY_BUDGET}/day (the Bridge disables tokens that keep exceeding ~24/day). "
-            "Try later, or pass --force."
-        )
+    if not force:
+        check_quota(conn, len(windows))
 
     if not _lease_held:
         # Manual syncs always run, but they push back automatic ones in other processes.
@@ -203,6 +225,7 @@ def sync(
              transactions_updated=?, errors=? WHERE id=?""",
         (finished, int(complete), len(accounts), totals["new"], totals["updated"], json.dumps(errors), run_id),
     )
+    conn.execute("DELETE FROM meta WHERE key='sync_paused_until'")  # access works again
     conn.commit()
     return {
         "requests": len(windows),
@@ -218,7 +241,7 @@ def sync(
 
 def status(conn: sqlite3.Connection) -> dict:
     last = last_successful_sync(conn)
-    last_attempt = conn.execute("SELECT * FROM sync_runs ORDER BY started_at DESC LIMIT 1").fetchone()
+    last_attempt = conn.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1").fetchone()
     counts = conn.execute(
         "SELECT (SELECT COUNT(*) FROM accounts), (SELECT COUNT(*) FROM transactions)"
     ).fetchone()

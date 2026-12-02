@@ -140,7 +140,12 @@ def finish_request(conn: sqlite3.Connection, row_id: int, ok: bool, note: str = 
 
 
 def requests_last_24h(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT COUNT(*) FROM requests WHERE at > ?", (int(time.time()) - 86400,)).fetchone()
+    # Requests logged more than a day "in the future" were recorded while the clock was wrong;
+    # counting them would block syncing until real time caught up with them.
+    now = int(time.time())
+    row = conn.execute(
+        "SELECT COUNT(*) FROM requests WHERE at > ? AND at <= ?", (now - 86400, now + 86400)
+    ).fetchone()
     return row[0]
 
 
