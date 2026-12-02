@@ -2,7 +2,7 @@ import datetime as dt
 import sqlite3
 from decimal import Decimal, InvalidOperation
 
-from .client import SimpleFINError
+from .client import SimpleFINError, sanitize, untrusted
 
 TX_DATE = "COALESCE(NULLIF(t.posted, 0), t.transacted_at, t.first_seen)"
 
@@ -39,9 +39,9 @@ def accounts(conn: sqlite3.Connection) -> list[dict]:
     return [
         {
             "id": r["id"],
-            "name": r["name"],
-            "institution": r["institution"],
-            "connection": r["connection"],
+            "name": untrusted(r["name"]),
+            "institution": untrusted(r["institution"]),
+            "connection": untrusted(r["connection"]),
             "currency": r["currency"],
             "balance": r["balance"],
             "available_balance": r["available_balance"],
@@ -63,7 +63,7 @@ def resolve_account_ids(conn: sqlite3.Connection, account: str | None) -> list[s
     if not account:
         return None
     rows = conn.execute(
-        "SELECT id FROM accounts WHERE id = ? OR name LIKE ?", (account, f"%{account}%")
+        "SELECT id FROM accounts WHERE id = ? OR sf_clean(name) LIKE ?", (account, f"%{sanitize(account)}%")
     ).fetchall()
     return [r["id"] for r in rows]
 
@@ -94,8 +94,8 @@ def transactions(
         where.append(f"{TX_DATE} < ?")
         params.append(end)
     if search:
-        where.append("(t.description LIKE ? OR t.payee LIKE ? OR t.memo LIKE ?)")
-        params += [f"%{search}%"] * 3
+        where.append("(sf_clean(t.description) LIKE ? OR sf_clean(t.payee) LIKE ? OR sf_clean(t.memo) LIKE ?)")
+        params += [f"%{sanitize(search)}%"] * 3
     if min_amount is not None:
         where.append("t.amount_cents >= ?")
         params.append(to_cents(min_amount))
@@ -113,14 +113,14 @@ def transactions(
     return [
         {
             "date": iso(r["date"]),
-            "account": r["account_name"],
+            "account": untrusted(r["account_name"]),
             "account_id": r["account_id"],
             "id": r["id"],
             "amount": r["amount"],
             "currency": r["currency"],
-            "description": r["description"],
-            "payee": r["payee"],
-            "memo": r["memo"],
+            "description": untrusted(r["description"]),
+            "payee": untrusted(r["payee"]),
+            "memo": untrusted(r["memo"]),
             "pending": bool(r["pending"]),
         }
         for r in conn.execute(sql, params).fetchall()
@@ -139,7 +139,7 @@ def balance_history(conn: sqlite3.Connection, account: str, since: str | None = 
         (*ids, start),
     ).fetchall()
     return [
-        {"account": r["name"], "date": iso(r["balance_date"]), "balance": r["balance"], "available_balance": r["available_balance"]}
+        {"account": untrusted(r["name"]), "date": iso(r["balance_date"]), "balance": r["balance"], "available_balance": r["available_balance"]}
         for r in rows
     ]
 
@@ -172,7 +172,7 @@ def summary(conn: sqlite3.Connection, *, since: str | None = "30d", until: str |
         "since": iso(start),
         "until": iso(end),
         "accounts": [
-            {"account": r["name"], "currency": r["currency"], "transactions": r["n"], "money_in": fmt(r["money_in"]), "money_out": fmt(r["money_out"])}
+            {"account": untrusted(r["name"]), "currency": r["currency"], "transactions": r["n"], "money_in": fmt(r["money_in"]), "money_out": fmt(r["money_out"])}
             for r in rows
         ],
     }

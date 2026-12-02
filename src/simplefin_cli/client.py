@@ -7,6 +7,7 @@ import re
 import ssl
 import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +23,16 @@ MAX_WINDOW_SECONDS = 90 * 86400
 USER_AGENT = "simplefin-cli/0.1 (+https://www.simplefin.org/protocol.html)"
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+# Text shown to a person or an agent drops every invisible character that could hide or reorder
+# what is displayed: control characters (C0/C1, including the one-byte CSI U+009B) and line or
+# paragraph separators become spaces; format characters (zero-width, bidi overrides and isolates,
+# soft hyphen, and the "tag" characters U+E0000-E007F that some models read but people can't see)
+# are dropped.
+_SPACE_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
+# Variation selectors carry no visible text of their own but can encode hidden bytes.
+_VARIATION_SELECTORS = re.compile(r"[\uFE00-\uFE0F\U000E0100-\U000E01EF]")
+# Long enough for a full Interac e-Transfer message (400 characters) and typical memos.
+UNTRUSTED_TEXT_LIMIT = 500
 
 
 class SimpleFINError(Exception):
@@ -45,7 +56,30 @@ class KeychainError(SimpleFINError):
 
 
 def sanitize(text: object) -> str:
-    return _CONTROL_CHARS.sub(" ", str(text)).strip()
+    text = _VARIATION_SELECTORS.sub("", str(text))
+    if text.isprintable():  # fast path: no control, format or separator characters
+        return text.strip()
+    out = []
+    for ch in text:
+        category = unicodedata.category(ch)
+        if category in _SPACE_CATEGORIES:
+            out.append(" ")
+        elif category != "Cf":
+            out.append(ch)
+    return "".join(out).strip()
+
+
+def untrusted(text: object, limit: int = UNTRUSTED_TEXT_LIMIT) -> str | None:
+    """Clean third-party text (bank descriptions, memos, names) before showing it to a person or agent.
+
+    Removes control, format (zero-width, bidi, tag) and separator characters and caps the length,
+    so a crafted memo can't smuggle terminal escapes or hidden instructions into a tool result.
+    Visible text, including runs of spaces, is left as stored so it can be searched for again.
+    """
+    if text is None:
+        return None
+    cleaned = sanitize(text)
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1].rstrip() + "\u2026"
 
 
 def _require_https(url: str) -> urllib.parse.SplitResult:

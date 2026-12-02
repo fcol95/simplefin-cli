@@ -103,6 +103,8 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     if created:
         os.chmod(path, 0o600)
     conn.row_factory = sqlite3.Row
+    # Searches match the text as displayed (see client.untrusted), not hidden characters in it.
+    conn.create_function("sf_clean", 1, lambda text: None if text is None else sanitize(text), deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     columns = {r[1] for r in conn.execute("PRAGMA table_info(sync_runs)")}

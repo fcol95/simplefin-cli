@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 from decimal import Decimal
 
+from .client import untrusted
 from .queries import TX_DATE, iso, parse_date
 
 DAY = 86400
@@ -174,8 +175,8 @@ def _evaluate(
         "next_expected": iso(int(next_expected))[:10],
         "status": "active" if active else "possibly cancelled",
         "confidence": confidence,
-        "accounts": sorted({c["account"] for c in matched}),
-        "example": example,
+        "accounts": sorted({untrusted(c["account"]) for c in matched}),
+        "example": untrusted(example),
     }
 
 
@@ -219,7 +220,8 @@ def find_recurring(
         for hit in found:
             if hit["status"] != "active" and not include_inactive:
                 continue
-            hit["merchant"] = merchant if len(found) == 1 else f"{merchant} ({hit['typical_amount']})"
+            label = untrusted(merchant)
+            hit["merchant"] = label if len(found) == 1 else f"{label} ({hit['typical_amount']})"
             hit["direction"] = direction
             results.append(hit)
 
@@ -260,11 +262,11 @@ def top_merchants(
         "until": iso(end),
         "merchants": [
             {
-                "merchant": e["merchant"],
+                "merchant": untrusted(e["merchant"]),
                 "spent": _money(e["cents"]),
                 "transactions": e["transactions"],
                 "average": _money(e["cents"] / e["transactions"]),
-                "accounts": sorted(e["accounts"]),
+                "accounts": sorted({untrusted(a) for a in e["accounts"]}),
             }
             for e in ranked
         ],
