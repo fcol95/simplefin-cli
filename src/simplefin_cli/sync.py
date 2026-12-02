@@ -172,6 +172,9 @@ def sync(
     errors: list[str] = []
     complete = True
     accounts: set[str] = set()
+    # Which accounts and connections this run couldn't vouch for: the others' account lists are
+    # still trustworthy, so one broken connection doesn't hide a removed account on another.
+    problems: dict = {"accounts": set(), "connections": set(), "unscoped": False}
     try:
         for window_start, window_end in windows:
             request_id = db.begin_request(conn)
@@ -181,7 +184,11 @@ def sync(
                 db.finish_request(conn, request_id, False, type(exc).__name__)
                 raise
             db.finish_request(conn, request_id, True)
-            complete = complete and not db.has_data_errors(data)
+            bad_accounts, bad_connections, unscoped = db.problem_scopes(data)
+            problems["accounts"] |= bad_accounts
+            problems["connections"] |= bad_connections
+            problems["unscoped"] = problems["unscoped"] or unscoped
+            complete = complete and not (bad_accounts or bad_connections or unscoped)
             counts = db.store_account_set(conn, data, (window_start, window_end))
             totals["new"] += counts["new"]
             totals["updated"] += counts["updated"]
@@ -201,8 +208,11 @@ def sync(
     finished = int(time.time())
     conn.execute(
         """UPDATE sync_runs SET finished_at=?, ok=1, complete=?, accounts=?, transactions_new=?,
-             transactions_updated=?, errors=? WHERE id=?""",
-        (finished, int(complete), len(accounts), totals["new"], totals["updated"], json.dumps(errors), run_id),
+             transactions_updated=?, errors=?, problems=? WHERE id=?""",
+        (
+            finished, int(complete), len(accounts), totals["new"], totals["updated"], json.dumps(errors),
+            json.dumps({k: sorted(v) if isinstance(v, set) else v for k, v in problems.items()}), run_id,
+        ),
     )
     conn.commit()
     return {

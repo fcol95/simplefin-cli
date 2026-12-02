@@ -1,3 +1,4 @@
+import json
 import datetime as dt
 import sqlite3
 from decimal import Decimal, InvalidOperation
@@ -30,14 +31,11 @@ def iso(ts: int | None) -> str | None:
 
 
 def accounts(conn: sqlite3.Connection) -> list[dict]:
-    # An account the Bridge left out of the latest complete sync was removed or re-linked under a
-    # new id there; its balance here is frozen and it would double up with its replacement.
-    row = conn.execute(
-        "SELECT started_at FROM sync_runs WHERE ok=1 AND complete=1 ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    last_complete = row[0] if row else None
+    # An account the Bridge left out of the latest trustworthy sync was removed or re-linked under
+    # a new id there; its balance here is frozen and it would double up with its replacement.
+    since, bad_accounts, bad_connections = _account_list_reference(conn)
     rows = conn.execute(
-        """SELECT a.id, a.name, a.currency, a.balance, a.available_balance, a.balance_date,
+        """SELECT a.id, a.conn_id, a.name, a.currency, a.balance, a.available_balance, a.balance_date,
                   COALESCE(a.last_seen, a.updated_at) AS last_seen,
                   c.name AS connection, COALESCE(c.org_name, c.org_url) AS institution
            FROM accounts a LEFT JOIN connections c ON c.conn_id = a.conn_id
@@ -53,10 +51,35 @@ def accounts(conn: sqlite3.Connection) -> list[dict]:
             "balance": r["balance"],
             "available_balance": r["available_balance"],
             "balance_date": iso(r["balance_date"]),
-            "stale": bool(last_complete and r["last_seen"] and r["last_seen"] < last_complete),
+            "stale": bool(
+                since and r["last_seen"] and r["last_seen"] < since
+                and r["id"] not in bad_accounts and r["conn_id"] not in bad_connections
+            ),
         }
         for r in rows
     ]
+
+
+def _account_list_reference(conn: sqlite3.Connection) -> tuple[int | None, set[str], set[str]]:
+    """When the latest trustworthy account list was fetched, and which accounts and connections in
+    it had errors (and so can't be judged by their absence).
+
+    A sync whose errors were all tied to particular accounts or connections still vouches for the
+    rest; only an error that couldn't be placed (or an older run, recorded before problems were
+    kept) needs a fully complete sync.
+    """
+    for r in conn.execute(
+        "SELECT started_at, complete, problems FROM sync_runs WHERE ok=1 ORDER BY id DESC LIMIT 50"
+    ):
+        if r["complete"]:
+            return r["started_at"], set(), set()
+        try:
+            problems = json.loads(r["problems"]) if r["problems"] else None
+        except ValueError:
+            problems = None
+        if isinstance(problems, dict) and not problems.get("unscoped"):
+            return r["started_at"], set(problems.get("accounts") or []), set(problems.get("connections") or [])
+    return None, set(), set()
 
 
 def to_cents(value: str) -> int:
