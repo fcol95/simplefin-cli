@@ -18,6 +18,10 @@ KEYRING_ACCOUNT = "access-url"
 ENV_ACCESS_URL = "SIMPLEFIN_ACCESS_URL"
 TIMEOUT_SECONDS = 120
 MAX_WINDOW_SECONDS = 90 * 86400
+# A year of transactions for a dozen accounts is a few MB; anything far larger is not a real reply.
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+# Setup tokens from SimpleFIN Bridge point at bridge.simplefin.org or beta-bridge.simplefin.org.
+KNOWN_BRIDGE_DOMAIN = "simplefin.org"
 # Cloudflare in front of the Bridge blocks the default Python-urllib user agent (error 1010).
 USER_AGENT = "simplefin-cli/0.1 (+https://www.simplefin.org/protocol.html)"
 
@@ -64,6 +68,31 @@ def _raise_if_edge_block(exc: urllib.error.HTTPError) -> None:
         raise SimpleFINError(f"Request blocked by the Bridge's CDN ({sanitize(body)}), not by SimpleFIN auth")
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """The protocol never needs redirects, so don't follow one to another host or to plain HTTP."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()
+        raise SimpleFINError(f"SimpleFIN request was redirected (HTTP {code}); refusing to follow it")
+
+
+def _open(request: urllib.request.Request) -> bytes:
+    opener = urllib.request.build_opener(
+        _RefuseRedirects(), urllib.request.HTTPSHandler(context=ssl.create_default_context())
+    )
+    with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+        body = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise SimpleFINError(f"SimpleFIN response exceeded {MAX_RESPONSE_BYTES // (1024 * 1024)} MB; refusing it")
+    return body
+
+
+def is_known_bridge(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == KNOWN_BRIDGE_DOMAIN or host.endswith("." + KNOWN_BRIDGE_DOMAIN)
+
+
 def decode_setup_token(token: str) -> str:
     cleaned = "".join(token.split())
     if not cleaned:
@@ -76,16 +105,20 @@ def decode_setup_token(token: str) -> str:
     return claim_url
 
 
-def claim_access_url(token: str) -> str:
+def claim_access_url(token: str, *, allow_any_host: bool = False) -> str:
     claim_url = decode_setup_token(token)
+    if not allow_any_host and not is_known_bridge(claim_url):
+        # A token handed over by someone else could point at their server, which would then feed
+        # fabricated "bank" data (and text aimed at agents) into the local database.
+        raise SimpleFINError(
+            f"Setup token points at {urllib.parse.urlsplit(claim_url).hostname}, not a "
+            f"{KNOWN_BRIDGE_DOMAIN} bridge. If you run your own bridge, pass --any-host."
+        )
     request = urllib.request.Request(
         claim_url, data=b"", method="POST", headers={"Content-Length": "0", "User-Agent": USER_AGENT}
     )
     try:
-        with urllib.request.urlopen(
-            request, timeout=TIMEOUT_SECONDS, context=ssl.create_default_context()
-        ) as response:
-            access_url = response.read().decode().strip()
+        access_url = _open(request).decode().strip()
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
             _raise_if_edge_block(exc)
@@ -100,6 +133,13 @@ def claim_access_url(token: str) -> str:
     parts = _require_https(access_url)
     if not parts.username or not parts.password:
         raise SimpleFINError("SimpleFIN returned an access URL without credentials")
+    if not allow_any_host and not is_known_bridge(access_url):
+        # The setup token is spent by now, so retrying it can't work.
+        raise SimpleFINError(
+            f"SimpleFIN returned an access URL for {parts.hostname}, not a {KNOWN_BRIDGE_DOMAIN} bridge, "
+            "so it was not stored. The setup token is now used up: if you trust that host, create a new "
+            "setup token and claim it with --any-host; otherwise disable the token at its bridge."
+        )
     return access_url
 
 
@@ -236,10 +276,7 @@ def fetch_accounts(
         "Authorization", "Basic " + base64.b64encode(credentials.encode()).decode()
     )
     try:
-        with urllib.request.urlopen(
-            request, timeout=TIMEOUT_SECONDS, context=ssl.create_default_context()
-        ) as response:
-            return json.loads(response.read().decode())
+        return json.loads(_open(request).decode())
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
             _raise_if_edge_block(exc)

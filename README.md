@@ -20,7 +20,7 @@ Data is synced into a local SQLite database, and every query reads that copy. Sy
    simplefin claim
    ```
 
-   The token works once. The access URL it returns is saved to the system keychain (macOS Keychain, Windows Credential Manager, or Secret Service on Linux) and never printed.
+   The token works once. The access URL it returns is saved to the system keychain (macOS Keychain, Windows Credential Manager, or Secret Service on Linux) and never printed. `claim` only accepts tokens for simplefin.org bridges; pass `--any-host` for a self-hosted bridge. Requests never follow redirects.
 
 3. **Load history:**
 
