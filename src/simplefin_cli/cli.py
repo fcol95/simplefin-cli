@@ -111,9 +111,12 @@ def cmd_accounts(args) -> int:
     with db.session() as conn:
         auto_sync(conn, args)
         rows = queries.accounts(conn)
+    if not args.json:
+        for r in rows:
+            r["flag"] = "stale" if r["stale"] else ""
     emit(rows, args.json, lambda r: table(r, [
         ("institution", "Institution"), ("name", "Account"), ("balance", "Balance"),
-        ("available_balance", "Available"), ("currency", "Cur"), ("balance_date", "As of"),
+        ("available_balance", "Available"), ("currency", "Cur"), ("balance_date", "As of"), ("flag", ""),
     ]))
     return 0
 

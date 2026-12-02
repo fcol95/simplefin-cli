@@ -107,10 +107,19 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn.create_function("sf_clean", 1, lambda text: None if text is None else sanitize(text), deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
-    columns = {r[1] for r in conn.execute("PRAGMA table_info(sync_runs)")}
-    if "complete" not in columns:
-        conn.execute("ALTER TABLE sync_runs ADD COLUMN complete INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "sync_runs", "complete", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "accounts", "last_seen", "INTEGER")
     return conn
+
+
+def _add_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    if column in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+        return
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc):  # another process migrated it first
+            raise
 
 
 @contextmanager
@@ -122,11 +131,21 @@ def session(path: Path | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def to_cents(amount: str) -> int:
+MAX_AMOUNT = Decimal(10) ** 13  # far beyond any real transaction, well inside SQLite's INTEGER
+MAX_TIMESTAMP = 10**11  # year 5138: anything later is garbage, and int(inf) would overflow
+
+
+def to_cents(amount: object) -> int | None:
+    """Whole cents for a SimpleFIN amount string, or None when it isn't a finite number."""
+    if amount is None or isinstance(amount, bool):
+        return None
     try:
-        return int((Decimal(str(amount)) * 100).to_integral_value())
+        value = Decimal(str(amount).strip())
     except InvalidOperation:
-        return 0
+        return None
+    if not value.is_finite() or abs(value) >= MAX_AMOUNT:
+        return None
+    return int((value * 100).to_integral_value())
 
 
 def begin_request(conn: sqlite3.Connection) -> int:
@@ -151,27 +170,44 @@ def requests_last_24h(conn: sqlite3.Connection) -> int:
     return row[0]
 
 
-def problem_scopes(data: dict) -> tuple[set[str], set[str]]:
-    """Account and connection ids the Bridge reported act./con. errors for."""
-    accounts, connections = set(), set()
-    for e in data.get("errlist") or []:
+def problem_scopes(data: dict) -> tuple[set[str], set[str], bool]:
+    """Account and connection ids the Bridge reported act./con. errors for, and whether some
+    problem couldn't be tied to one (which makes every account's data suspect)."""
+    accounts, connections, unscoped = set(), set(), False
+    errlist = data.get("errlist") or []
+    for e in errlist:
+        if not isinstance(e, dict):
+            unscoped = True
+            continue
         code = str(e.get("code") or "")
-        if code.startswith("act.") and e.get("account_id"):
-            accounts.add(e["account_id"])
-        elif code.startswith("con.") and e.get("conn_id"):
-            connections.add(e["conn_id"])
-    return accounts, connections
+        if code.startswith("act."):
+            if e.get("account_id"):
+                accounts.add(e["account_id"])
+            else:
+                unscoped = True
+        elif code.startswith("con."):
+            if e.get("conn_id"):
+                connections.add(e["conn_id"])
+            else:
+                unscoped = True
+    # Protocol v1 only has free-text `errors`, which can't be tied to an account. (v2 responses
+    # always carry an `errlist` key, even when empty.)
+    if "errlist" not in data and data.get("errors"):
+        unscoped = True
+    return accounts, connections, unscoped
 
 
 def has_data_errors(data: dict) -> bool:
-    return any(str(e.get("code") or "").startswith(("act.", "con.")) for e in data.get("errlist") or [])
+    accounts, connections, unscoped = problem_scopes(data)
+    return bool(accounts or connections or unscoped)
 
 
 def store_account_set(conn: sqlite3.Connection, data: dict, window: tuple[int, int] | None) -> dict:
     """Upsert one /accounts response. Returns counts of new and updated transactions."""
     now = int(time.time())
     new = updated = 0
-    bad_accounts, bad_connections = problem_scopes(data)
+    skipped: list[str] = []
+    bad_accounts, bad_connections, unscoped_problem = problem_scopes(data)
 
     for c in data.get("connections") or []:
         conn.execute(
@@ -184,20 +220,29 @@ def store_account_set(conn: sqlite3.Connection, data: dict, window: tuple[int, i
         )
 
     for a in data.get("accounts") or []:
+        if not isinstance(a, dict) or not a.get("id"):
+            skipped.append("Skipped an account with no id")
+            continue
         account_id = a["id"]
         conn_id = a.get("conn_id") or (a.get("org") or {}).get("id")
+        # Name, currency and connection always follow the latest response; the balance only moves
+        # forward in time, so an older window processed later can't overwrite a newer balance.
+        newer = "(accounts.balance_date IS NULL OR excluded.balance_date >= accounts.balance_date)"
         conn.execute(
-            """INSERT INTO accounts (id, conn_id, name, currency, balance, available_balance, balance_date, extra, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            f"""INSERT INTO accounts (id, conn_id, name, currency, balance, available_balance,
+                  balance_date, extra, updated_at, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET conn_id=excluded.conn_id, name=excluded.name,
-                 currency=excluded.currency, balance=excluded.balance,
-                 available_balance=excluded.available_balance, balance_date=excluded.balance_date,
-                 extra=excluded.extra, updated_at=excluded.updated_at
-               WHERE accounts.balance_date IS NULL OR excluded.balance_date >= accounts.balance_date""",
+                 currency=excluded.currency, extra=excluded.extra, updated_at=excluded.updated_at,
+                 last_seen=excluded.last_seen,
+                 balance=CASE WHEN {newer} THEN excluded.balance ELSE accounts.balance END,
+                 available_balance=CASE WHEN {newer} THEN excluded.available_balance
+                                        ELSE accounts.available_balance END,
+                 balance_date=CASE WHEN {newer} THEN excluded.balance_date ELSE accounts.balance_date END""",
             (
                 account_id, conn_id, a.get("name") or account_id, a.get("currency"), a.get("balance"),
                 a.get("available-balance"), a.get("balance-date"),
-                json.dumps(a["extra"]) if a.get("extra") else None, now,
+                json.dumps(a["extra"]) if a.get("extra") else None, now, now,
             ),
         )
         if a.get("balance") is not None and a.get("balance-date"):
@@ -212,13 +257,23 @@ def store_account_set(conn: sqlite3.Connection, data: dict, window: tuple[int, i
             continue
         seen_ids = []
         for t in transactions:
+            problem = _transaction_problem(t)
+            if problem:
+                # One malformed record must not block every other account's sync, and must not
+                # be stored as $0 where it would silently drop out of totals. It still counts as
+                # seen, so a stored copy isn't deleted as a stale pending row.
+                if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]:
+                    seen_ids.append(t["id"])
+                label = _short(t.get("id") if isinstance(t, dict) else "?")
+                skipped.append(f"Skipped transaction {label} in account {_short(account_id)}: {problem}")
+                continue
             seen_ids.append(t["id"])
             existing = conn.execute(
                 "SELECT 1 FROM transactions WHERE account_id=? AND id=?", (account_id, t["id"])
             ).fetchone()
             values = (
-                int(t.get("posted") or 0), t.get("transacted_at"), str(t.get("amount", "0")),
-                to_cents(t.get("amount", "0")), t.get("description") or "", t.get("payee"), t.get("memo"),
+                int(t.get("posted") or 0), _int_or_none(t.get("transacted_at")), str(t["amount"]).strip(),
+                to_cents(t["amount"]), t.get("description") or "", t.get("payee"), t.get("memo"),
                 int(bool(t.get("pending"))), json.dumps(t["extra"]) if t.get("extra") else None,
             )
             if existing:
@@ -240,21 +295,70 @@ def store_account_set(conn: sqlite3.Connection, data: dict, window: tuple[int, i
 
         # A pending transaction usually reappears under a new id once it posts, so pending rows
         # in the fetched window that the server no longer returns are stale.
-        if window is not None and account_id not in bad_accounts and conn_id not in bad_connections:
-            placeholders = ",".join("?" * len(seen_ids)) or "NULL"
+        if (
+            window is not None
+            and not unscoped_problem
+            and account_id not in bad_accounts
+            and conn_id not in bad_connections
+        ):
+            # With nothing returned, `id NOT IN (NULL)` would match no row, so leave the clause out.
+            not_seen = f"AND id NOT IN ({','.join('?' * len(seen_ids))})" if seen_ids else ""
             conn.execute(
                 f"""DELETE FROM transactions WHERE account_id=? AND pending=1
                     AND COALESCE(NULLIF(posted, 0), transacted_at, first_seen) >= ?
                     AND COALESCE(NULLIF(posted, 0), transacted_at, first_seen) < ?
-                    AND id NOT IN ({placeholders})""",
+                    {not_seen}""",
                 (account_id, window[0], window[1], *seen_ids),
             )
 
     conn.commit()
-    return {"new": new, "updated": updated}
+    if len(skipped) > MAX_SKIP_MESSAGES:  # keep sync status readable when a whole feed is malformed
+        skipped = skipped[:MAX_SKIP_MESSAGES] + [f"...and {len(skipped) - MAX_SKIP_MESSAGES} more skipped records"]
+    return {"new": new, "updated": updated, "skipped": skipped}
+
+
+MAX_SKIP_MESSAGES = 20
+
+
+def _short(value: object, limit: int = 60) -> str:
+    text = sanitize(value)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _timestamp(value: object) -> int | None:
+    """An epoch timestamp, or None when missing or not a plausible one."""
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        ts = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return ts if 0 <= ts <= MAX_TIMESTAMP else None
+
+
+def _int_or_none(value: object) -> int | None:
+    return _timestamp(value)
+
+
+def _transaction_problem(t: object) -> str | None:
+    if not isinstance(t, dict):
+        return "not an object"
+    if not isinstance(t.get("id"), str) or not t["id"]:
+        return "no id"
+    if to_cents(t.get("amount")) is None:
+        return f"amount {_short(t.get('amount'))!r} is not a number"
+    if t.get("posted") not in (None, 0, "") and _timestamp(t.get("posted")) is None:
+        return f"posted {_short(t.get('posted'))!r} is not a timestamp"
+    for field in ("description", "payee", "memo"):
+        if t.get(field) is not None and not isinstance(t[field], str):
+            return f"{field} is not text"
+    return None
 
 
 def collect_errors(data: dict) -> list[str]:
-    errors = [sanitize(e.get("msg") or e.get("code") or e) for e in data.get("errlist") or []]
+    errors = [
+        sanitize((e.get("msg") or e.get("code") or e) if isinstance(e, dict) else e)
+        for e in data.get("errlist") or []
+    ]
     errors += [sanitize(e) for e in data.get("errors") or [] if sanitize(e) not in errors]
     return errors
