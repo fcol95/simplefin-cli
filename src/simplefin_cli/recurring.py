@@ -4,7 +4,7 @@ import re
 import sqlite3
 import statistics
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal
 
 from . import queries
@@ -38,12 +38,25 @@ _TRANSFER = re.compile(
     # "PAIEMENT - MERCI".
     r"\bTFR-|ONLINE BANKING TRANSFER|^PAYMENT FROM\b|\bVIREMENT ENTRE\b|\bTRANSFERT ENTRE\b|"
     r"PAIEMENT[ -]*MERCI|PAIEMENT (CARTE (DE )?CR[E\u00c9]DIT|VISA|MASTERCARD|MC\b|AMEX|AMERICAN EXPRESS)|"
-    r"^PAIEMENT FACTURE\b.*/\s*(VISA|MASTERCARD|MC|AMEX|AMERICAN EXPRESS)\b",
+    # Desjardins in English, as SimpleFIN Bridge (via MX) passes it on: "Transfer between folios
+    # /to XXX1111-PCA", "Transfer - AccesD - Internet /to XXX2222-PCA" (the member's own folios
+    # are masked; a transfer to someone else's account shows its number and stays in), "Bill
+    # payment - AccesD - Internet /Platinum Visa Rewards Card", and on the card side
+    # "PAIEMENT CAISSE" / "BRANCH PAYMENT".
+    r"\bTRANSFER BETWEEN\b|^(TRANSFER|VIREMENT)\b.*/\s*(TO|FROM|[A\u00c0]|DE)\s+XXX\d|"
+    r"^PAIEMENT CAISSE\b|\bBRANCH PAYMENT\b|"
+    r"^(PAIEMENT FACTURE|BILL PAYMENT)\b.*/\s*MC\b|"
+    r"^(PAIEMENT FACTURE|BILL PAYMENT)\b.*/.*\b(VISA|MASTERCARD|AMEX|AMERICAN EXPRESS)\b",
     re.I,
 )
 # Desjardins bill payments name the payee after a slash: "Paiement facture - AccesD Internet
-# /Hydro-Quebec". Without this every bill would share one merchant name.
-_BILL_PAYMENT = re.compile(r"^PAIEMENT FACTURE\b.*/\s*(\S.*)$", re.I)
+# /Hydro-Quebec", "Bill payment - AccesD - Internet /Hydro-Quebec". Without this every bill
+# would share one merchant name.
+_BILL_PAYMENT = re.compile(r"^(?:PAIEMENT FACTURE|BILL PAYMENT)\b.*/\s*(\S.*)$", re.I)
+# Interac e-Transfers name the other person after a slash: "Interac e-Transfer to /JOHN DOE/".
+_INTERAC = re.compile(r"^(?:INTERAC E-TRANSFER|VIREMENT INTERAC)\b[^/]*/\s*(?P<who>[^/]*[^/\s])", re.I)
+# A web domain ending, which aggregators add to a merchant's name one month and not the next.
+_DOMAIN_END = re.compile(r"\.(?:COM|CA|NET|ORG|IO|AI|CO)$")
 # Card-present (tap to pay) purchases are almost never subscriptions.
 _CARD_PRESENT = re.compile(r"^(APLPAY|APPLE PAY)\b", re.I)
 
@@ -86,6 +99,25 @@ def merchant_key(description: str) -> str:
     tokens = [re.sub(r"(\.COM|\.NET|\.IO|\.AI|\.CO)/.*$", r"\1", t) for t in tokens]
     key = " ".join(tokens[:3]) if tokens else description.upper().strip()
     return key or "UNKNOWN"
+
+
+def merchant_name(row) -> str:
+    """The merchant a transaction belongs to: its payee when the bank or aggregator gave one,
+    else its description, normalized by merchant_key.
+
+    Interac e-Transfers are named after the other person instead: aggregators (MX, behind
+    SimpleFIN Bridge) give every one of them the payee "Interac e-Transfer", which would lump the
+    rent in with every payment to or from a friend.
+    """
+    if who := _INTERAC.match(row["description"] or ""):
+        return "INTERAC " + merchant_key(who.group("who"))
+    return merchant_key(row["payee"] or row["description"])
+
+
+def _group_key(name: str) -> str:
+    """Names that differ only by a domain ending are one merchant: the same monthly charge has
+    arrived as "Spotify" one month and "Spotify.com" the next."""
+    return _DOMAIN_END.sub("", name)
 
 
 def _rows(conn: sqlite3.Connection, start: int | None, end: int | None) -> list[sqlite3.Row]:
@@ -232,7 +264,9 @@ def _evaluate(
     # Tap-to-pay purchases are shopping unless identical and monthly or longer (a membership
     # paid in person). A loose cluster at a merchant that mostly charges other amounts is too.
     card_present = all(_CARD_PRESENT.match(c["description"] or "") for c in matched)
-    mostly_other = not fixed and len(matched) / len(charges) < 0.6
+    # An exact-price pair among dozens of other purchases (two Amazon orders a month apart within
+    # 50 cents) is chance; a second subscription next to another one at the merchant isn't.
+    mostly_other = len(matched) / len(charges) < (0.25 if fixed else 0.6)
     if (card_present or mostly_other) and not (occurrences >= 3 and cv <= 0.02 and not frequent):
         return None
     last = max(c["date"] for c in matched)
@@ -287,16 +321,20 @@ def find_recurring(
     # Per account: the same subscription on two cards (or two family plans) is two series, and
     # interleaving them would hide both behind irregular intervals.
     groups: dict[tuple[str, str, str], list[sqlite3.Row]] = defaultdict(list)
+    names: dict[str, Counter] = defaultdict(Counter)
     for r in rows:
         if r["amount_cents"] == 0 or (r["amount_cents"] > 0 and not include_income) or is_transfer(r):
             continue
         direction = "out" if r["amount_cents"] < 0 else "in"
-        groups[(merchant_key(r["payee"] or r["description"]), r["account_id"], direction)].append(r)
+        name = merchant_name(r)
+        names[_group_key(name)][name] += 1
+        groups[(_group_key(name), r["account_id"], direction)].append(r)
 
     results = []
-    for (merchant, account_id, direction), charges in groups.items():
+    for (key, account_id, direction), charges in groups.items():
         if len(charges) < max(2, min_occurrences):
             continue
+        merchant = names[key].most_common(1)[0][0]
         now = reference.get(account_id, time.time())
         # First look for exact-price series (one merchant can bill several subscriptions, e.g.
         # Apple or Google); fall back to a looser cluster for bills that vary (utilities, phone).
@@ -326,6 +364,8 @@ def find_recurring(
             label = untrusted(merchant)
             hit["merchant"] = label if len(found) == 1 else f"{label} ({hit['typical_amount']})"
             hit["direction"] = direction
+            if direction == "in":
+                hit["kind"] = "income"
             results.append(hit)
 
     results.sort(key=lambda r: -float(r["monthly_cost"]))
@@ -363,15 +403,18 @@ def top_merchants(
     for r in _rows(conn, start, end):
         if r["amount_cents"] >= 0 or (not include_transfers and is_transfer(r)):
             continue
-        key = merchant_key(r["payee"] or r["description"])
+        name = merchant_name(r)
         entry = totals.setdefault(
-            (key, r["currency"]),
-            {"merchant": key, "currency": r["currency"], "cents": 0, "transactions": 0, "accounts": set()},
+            (_group_key(name), r["currency"]),
+            {"names": Counter(), "currency": r["currency"], "cents": 0, "transactions": 0, "accounts": set()},
         )
+        entry["names"][name] += 1
         entry["cents"] += -r["amount_cents"]
         entry["transactions"] += 1
         entry["accounts"].add(r["account"])
     ranked = sorted(totals.values(), key=lambda e: -e["cents"])[: max(1, limit)]
+    for e in ranked:
+        e["merchant"] = e["names"].most_common(1)[0][0]
     return {
         "since": utc(start),
         "until_exclusive": utc(end),

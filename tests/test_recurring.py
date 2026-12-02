@@ -153,6 +153,50 @@ class DetectionTests(RecurringTestCase):
         self.assertEqual(result["recurring"][0]["status"], "possibly cancelled")
 
 
+class AggregatorPayeeTests(RecurringTestCase):
+    def test_domain_ending_does_not_split_a_subscription(self):
+        charges = monthly("c", "SPOTIFY P1A2B3C4D5     SPOTIFY.COMSE", ["11.99"] * 3, 75)
+        for c, payee in zip(charges, ("Spotify", "Spotify.com", "Spotify")):
+            c["payee"] = payee
+        self.store(("C", "Visa", "CAD", charges))
+        found = recurring.find_recurring(self.conn)["recurring"]
+        self.assertEqual([(s["merchant"], s["occurrences"]) for s in found], [("SPOTIFY", 3)])
+        merchants = recurring.top_merchants(self.conn, since=None)["merchants"]
+        self.assertEqual([(m["merchant"], m["transactions"]) for m in merchants], [("SPOTIFY", 3)])
+
+    def test_interac_rent_found_and_friends_kept_apart(self):
+        rent = monthly("r", "Interac e-Transfer to /GESTION IMMOBILIERE EXEMPLE/", ["1450.00"] * 3, 75)
+        friends = [{"id": f"f{i}", "posted": NOW - (70 - 30 * i) * DAY, "amount": "-75.00",
+                    "description": f"Interac e-Transfer to /FRIEND {i}/"} for i in range(3)]
+        for c in rent + friends:
+            c["payee"] = "Interac e-Transfer"
+        self.store(("C", "Chequing", "CAD", rent + friends))
+        found = recurring.find_recurring(self.conn)["recurring"]
+        self.assertEqual([s["merchant"] for s in found], ["INTERAC GESTION IMMOBILIERE EXEMPLE"])
+
+    def test_lookalike_pair_among_many_purchases_is_not_a_subscription(self):
+        shopping = [{"id": f"s{i}", "posted": NOW - (80 - 3 * i) * DAY, "amount": f"-{13 + 7 * i}.{i:02d}",
+                     "description": "AMZN Mktp CA", "payee": "Amazon"} for i in range(20)]
+        pair = [{"id": f"p{i}", "posted": NOW - (61 - 30 * i) * DAY, "amount": a,
+                 "description": "AMZN Mktp CA", "payee": "Amazon"} for i, a in enumerate(("-17.20", "-17.45"))]
+        self.store(("C", "Visa", "CAD", shopping + pair))
+        self.assertEqual(recurring.find_recurring(self.conn)["recurring"], [])
+
+    def test_second_line_at_the_same_carrier_is_kept(self):
+        self.store(("C", "Visa", "CAD", monthly("a", "TELCO MOBILE", ["25.00"] * 3, 75)
+                    + monthly("b", "TELCO MOBILE", ["40.00"] * 2, 45)))
+        amounts = sorted(s["typical_amount"] for s in recurring.find_recurring(self.conn)["recurring"])
+        self.assertEqual(amounts, ["25.00", "40.00"])
+
+    def test_recurring_deposits_are_income(self):
+        self.store(("C", "Chequing", "CAD", [
+            {"id": f"pay{i}", "posted": NOW - (70 - 14 * i) * DAY, "amount": "2500.00", "description": "Payroll /ACME"}
+            for i in range(6)
+        ]))
+        found = recurring.find_recurring(self.conn, include_income=True)["recurring"]
+        self.assertEqual([(s["kind"], s["direction"]) for s in found], [("income", "in")])
+
+
 class TransferTests(unittest.TestCase):
     def row(self, description):
         return {"description": description, "payee": None}
@@ -173,6 +217,19 @@ class TransferTests(unittest.TestCase):
                   "NETFLIX.COM", "TIM HORTONS #1234 MONTREAL QC"):
             self.assertFalse(recurring.is_transfer(self.row(d)), d)
 
+    def test_desjardins_english_wording_via_simplefin(self):
+        # As the Bridge passes Desjardins on in English (seen live).
+        for d in ("Transfer between folios /to XXX1111-PCA", "Transfer between folios /from XXX2222-PCA",
+                  "Transfer - AccsD - Internet /to XXX2222-PCA", "Transfer - AccsD - Internet /from XXX1111-PCA",
+                  "Bill payment - AccsD - Internet /Platinum Visa Rewards Car",
+                  "Bill payment - AccsD - Internet /Desjardins Platinum Visa Rewa",
+                  "PAIEMENT CAISSE", "PAIEMENT CAISSE - MERCI                  BRANCH PAYMENT - THANK YOU"):
+            self.assertTrue(recurring.is_transfer(self.row(d)), d)
+        for d in ("Transfer - AccsD - Internet /to 9876543-PCA",  # someone else's account
+                  "Bill payment - AccsD - Internet /Hydro-Quebec", "Interac e-Transfer to /GESTION IMMOBILIERE EXEMPLE/",
+                  "Insurance /ASSUREUR EXEMPLE", "Payroll /Exemple Logiciels Inc."):
+            self.assertFalse(recurring.is_transfer(self.row(d)), d)
+
     def test_payroll_is_not_a_card_payment(self):
         self.assertFalse(recurring.is_transfer(self.row("PAYROLL PAYMENT FROM ACME")))
 
@@ -191,6 +248,16 @@ class MerchantKeyTests(unittest.TestCase):
         self.assertEqual(recurring.merchant_key("407 ETR 123456789"), "407 ETR")
         self.assertEqual(recurring.merchant_key("STORE 12345 TORONTO"), "STORE TORONTO")
         self.assertEqual(recurring.merchant_key("0123 TIM HORTONS MONTREAL QC"), "TIM HORTONS MONTREAL")
+
+    def test_interac_named_after_the_other_person(self):
+        row = {"description": "Interac e-Transfer to /GESTION IMMOBILIERE EXEMPLE/", "payee": "Interac e-Transfer"}
+        self.assertEqual(recurring.merchant_name(row), "INTERAC GESTION IMMOBILIERE EXEMPLE")
+        row = {"description": "Virement Interac \u00e0 /JEAN TREMBLAY/", "payee": None}
+        self.assertEqual(recurring.merchant_name(row), "INTERAC JEAN TREMBLAY")
+        self.assertEqual(recurring.merchant_name({"description": "AMZN Mktp CA*PH37B3P03", "payee": "Amazon"}), "AMAZON")
+
+    def test_english_bill_payment_named_by_payee(self):
+        self.assertEqual(recurring.merchant_key("Bill payment - AccsD - Internet /Hydro-Quebec"), "HYDRO-QUEBEC")
 
     def test_desjardins_bill_payment_named_by_payee(self):
         self.assertEqual(
